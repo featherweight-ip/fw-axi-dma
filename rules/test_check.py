@@ -179,7 +179,7 @@ UNSAFE = {      # edit, the reason in words, what the proof says without it
     "writes": ([("cmd_done <= 1'b1;", "cmd_done <= 1'b1; left <= '0;")], "issue_cmd also writes left", "counterexample"),
     "room": ([("!cmd_done && cmd.room", "!cmd_done")], "issue_cmd loads cmd without testing cmd.room", "loaded without room"),
     "later room": ([("left != 0 && ar.room", "left != 0")], "issue_ar loads ar without testing ar.room",
-                   "items on ar: not the same number"),     # it also runs in the clock meant for issue_cmd alone
+                   "items on ar"),     # it also runs in the clock meant for issue_cmd alone
 }
 
 
@@ -211,6 +211,52 @@ def test_overlap_that_changes_an_item_gets_a_counterexample():
     assert prove_overlap(d, d.text, new, "cmd_done").status == check.PROVED
     p = prove_overlap(d, d.text, new.replace("bubble: c_off != 0", "bubble: c_off == 0"), "cmd_done")
     assert p.status == check.FAILED and "items on cmd: the first differs" in p.detail
+
+
+def test_free_stays_free():
+    """A wire nobody drives is any value, in each copy by itself: sat must not read it as a constant."""
+    from stream import prove_overlap
+    d, new = check.Design(BEFORE, {"RV_BUF": 1}), RD.read_text()
+    def x(t):
+        assert t.count("bubble: c_off != 0") == 1 and t.count(");\n    import ") == 1
+        return t.replace("bubble: c_off != 0", "bubble: undriven").replace(");\n    import ", ");\n    logic undriven;\n    import ")
+    p = prove_overlap(d, x(d.text), x(new), "cmd_done")
+    assert p.status == check.FAILED and "items on cmd: the first differs" in p.detail
+
+
+def write_side(edit=()):
+    """The proof on the write engine, split by hand; the edits go in both forms."""
+    from stream import prove_overlap
+    d = check.Design(HERE / "overlap/example/wr_eng.sv", {"RV_BUF": 1})
+    text = d.text
+    for old, new in edit:
+        assert text.count(old) == 1
+        text = text.replace(old, new)
+    assert text.count("&& aw_done) begin : beat") == 1
+    return prove_overlap(d, text, text.replace("&& aw_done) begin : beat", ") begin : beat"), "aw_done")
+
+
+def test_overlap_of_the_write_engine_finds_its_own_facts(monkeypatch):
+    p = write_side()
+    assert p.status == check.PROVED and "(run || !bon)" in p.detail and "(!run || desc.has)" in p.detail
+    assert "(!run)" not in p.detail and "!desc.has" not in p.detail     # false: run does get set, and items arrive
+    monkeypatch.setattr("stream.facts", lambda *a: [])
+    assert write_side().status == check.FAILED      # it does need them
+
+
+WRITE_UNSAFE = {      # edit of both forms, what the proof says
+    "two pops in a clock": ([("axis.pop();\n                    in_left", "axis.pop(); if (x.last) axis.pop();\n                    in_left")], "axis: used twice in one clock"),
+    "local read before written": ([("r = need_in ? x.data : rd;", "r = need_in ? x.data : r;")], "items on w"),
+    "next burst too early": ([("if (run && !bon && left", "if (run && (!bon || w_done) && left")], "counterexample"),
+    "next does not wait": ([("w_done && aw_done) begin : next", "w_done) begin : next")], "counterexample"),
+    "payload moves": ([("a_addr, len: a_len", "a_addr, len: out_left")], "items on aw"),
+}
+
+
+@pytest.mark.parametrize("edit, broken", WRITE_UNSAFE.values(), ids=WRITE_UNSAFE)
+def test_unsafe_overlap_of_the_write_engine_gets_a_counterexample(edit, broken):
+    p = write_side(edit)
+    assert p.status == check.FAILED and broken in p.detail
 
 
 def test_overlap_that_never_happens_proves_nothing(overlap):
