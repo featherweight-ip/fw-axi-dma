@@ -81,7 +81,9 @@ link wr example.s_axi_awvalid[0]
 
 Errors, each with the instance and pins it is about:
 
-- a link with no map and no `mmap_none`. A map of only `ANY` regions speaks for the initiator, so a target on the link still needs its own;
+- a target with no map and no `mmap_none` on its link. A map of only `ANY` regions speaks for the initiator, so it does not count;
+- an initiator with nothing that says which addresses it is meant to use: no map of only `ANY` regions, no `mmap_none`, and no route that has
+  this link as a way out (as the crossbar's target side has). What is behind input pins of the top is not asked: it states that where it is;
 - `mmap_none` and a map on the same link;
 - a view whose other pins are not those of the component, that sees fewer address bits than the target, or that watches the result of logic;
 - a map without a view, a view on a net no component uses, a route that no component could do, a valid pin left open.
@@ -93,7 +95,29 @@ Limits:
 
 - An instance with AXI pins and no map module inside is taken as a closed box, as vendor RTL must be. So an unmapped link hidden inside such a
   module is not reported.
-- A link carries the map, not each component on it. When target and initiator should both have one, only the target's is demanded.
+- A map belongs to a link, not to one component on it: only its kind (`ANY` or not) says whether it speaks for the initiator or the target.
 - A net passed on by an `assign` or through a SystemVerilog interface is not followed: it counts as another link, or is not seen.
 - A decoder (`mmap_decode`) is listed with the net it decodes, not tied to the interface the address came from.
 - Whether the map is true is not checked here; the assertions do that, in simulation.
+
+## The system
+
+`mmap/system/system.sv`: a CPU driver and the DMA share two RAMs through the unmodified crossbar. Every initiator's link carries two facts:
+
+```
+link wr system.s_axi_awvalid[1]
+  initiator system.dma.m_axi (axi_dma, 32 address bits)
+  target    system.xbar.s_axi[1] (axi_crossbar, 32 address bits)
+  watch system.uses[1].wr_map (32 address bits)                             what it is meant to address: declared
+    ANY   0x00000000..0xffffffff
+  route system.xbar_map.s_port[1].wr (32 address bits), through system.xbar   what it can address: from the crossbar's parameters
+    ROUTE 0x00040000..0x0004ffff -> port 1: system.m_axi_awvalid[1]
+```
+
+The DMA goes where software sends it, so `ANY` over its whole address space is all the hardware can say. The system then narrows it: this DMA
+cannot write to RAM 0. If more is known about the software, a smaller `ANY` region says so, and is checked like any map.
+
+`python mmap/system/run.py` (about 15 s when it must build) checks, by simulation: data goes CPU -> RAM 0 -> DMA -> RAM 1 -> CPU, also within RAM 1
+and up to the end of the windows, and no map complains, with verilog-axi's DMA and with this repo's G-form. A smaller promise (the DMA reads only
+RAM 0), broken by a copy the crossbar allows, is reported by that promise alone. By extraction: all links and maps are as expected and the
+same for both DMAs, and an initiator without its own map is named. Addresses outside every window are not tried here.

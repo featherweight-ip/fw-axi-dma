@@ -334,15 +334,24 @@ class Extractor:
             self.error(f"{m.inst}: no single component is on its input and all its outputs")
 
     def complete(self):
-        """Every link needs a map or mmap_none. A map with only ANY speaks for the initiator, so it does not do for a target."""
+        """Every end of a link must be spoken for, or the link have mmap_none. For a target, by a map with more than ANY in it. For an
+        initiator, by a map of only ANY (what it is meant to use), or by a route it is the way out of. Outside initiators are not asked."""
+        maps = self.ir.maps
+        routed = {(net, m.through) for m in maps.values() if m.form == "route" for net in m.outs}
         for link in self.ir.links.values():
-            maps = [self.ir.maps[m] for m in link.maps]
+            if link.tied_off:
+                continue
+            here = [maps[m] for m in link.maps]
+            what = "writes" if link.dir == "wr" else "reads"
+            none = any(m.form == "none" for m in here)
+            meant = [m for m in here if m.regions and all(r.kind == "ANY" for r in m.regions)]
             targets = [e for e in link.ends if e.role == "target"]
-            full = [m for m in maps if m.form == "none" or not targets or not m.regions or any(r.kind != "ANY" for r in m.regions)]
-            if link.ends and not link.tied_off and not full:
-                who = " and ".join(f"{e.inst}.{e.pins}" for e in targets or link.ends)
-                self.error(f"{who}: no map and no mmap_none for {'writes' if link.dir == 'wr' else 'reads'} ({link.net})")
-            if len(maps) > 1 and any(m.form == "none" for m in maps):
+            if link.ends and not none and len(meant) == len(here) and (targets or not here):
+                self.error(f"{' and '.join(f'{e.inst}.{e.pins}' for e in targets or link.ends)}: no map and no mmap_none for {what} ({link.net})")
+            for e in link.ends:
+                if e.role == "initiator" and not (e.outside or none or meant or (link.net, e.inst) in routed):
+                    self.error(f"{e.inst}.{e.pins}: nothing says which addresses its {what} are meant to use ({link.net})")
+            if len(here) > 1 and none:
                 self.error(f"{link.net}: has mmap_none and also a map: {', '.join(link.maps)}")
 
 
