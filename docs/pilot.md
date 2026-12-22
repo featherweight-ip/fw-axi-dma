@@ -4,13 +4,14 @@
 whole engine still cannot hang? The G-form engines (named guarded actions on ready/valid channels) were the subject.
 
 **Answer.** Yes for three rules. Two of them buy something, and the gains hold after placement with wires. Used together they
-bring our engines to about the speed of the original ones. The third rule, the newest idea, is proved but fits one module only.
+bring our engines to about the speed of the original ones. The third rule, `overlap`, is the newest idea. It is now accepted on two
+modules with nothing about them typed in, but it has not made any engine clearly faster.
 
 | rule | what it does | buys | costs (placed area) |
 |---|---|---|---|
 | `buffer`, on the data channels | a channel holds two items, not one | **half the cycles for a long read**; 34-35% fewer bench cycles, from 1.7 to 1.1 times the original's | 23-26% at 32 bits, 32-33% at 64 |
 | `carry_select` | splits a long address adder | **12-13% shorter period** at 64 bits; 3-5% at 32 bits | 5-6% at 64 bits; at 32 bits 5% on the write engine, within the noise on the read engine |
-| `overlap` | two steps that ran in turn run together | one cycle for a lone read descriptor; no period or area gain | period slightly worse at 64 bits (synthesis; not placed) |
+| `overlap` | two steps that ran in turn run together | read: one cycle for a lone descriptor, no period or area gain. Write: nothing over the plain G-form engine | read: period slightly worse at 64 bits (synthesis; not placed). Write: area and period not measured |
 
 A second entry on the *command* channel (`cmd_a`) buys nothing measured and costs 15-20% of the read engine's area
 (synthesis). The rule is the same; where it is applied decides. No tool chose the place: a person did.
@@ -69,11 +70,35 @@ Every proof is for one configuration (widths, buffers) per run, and trusts slang
   module lets an item depend on timing.
 - **`overlap`**: every channel carries the same items in the same order, for any length of time. No invariant was written by
   hand. Assumed, not checked: the module never pops an empty channel before the rewrite, and its surroundings do not
-  depend on timing. Not covered: the order between channels, and a transfer cut off by a reset.
+  depend on timing. Not covered: the order between channels, and a transfer cut off by a reset. It holds for the read address
+  module and for the write engine. The write engine needs 10 facts about which states can be reached; the proof finds and proves
+  them itself, in about 2 seconds.
+- **A flaw found and fixed in the `overlap` proof.** One yosys setting (`opt -full`) turned signals that must be free into fixed ones, so
+  earlier versions of the proof could cover fewer cases than this page said. With the setting changed the read module is still
+  proved, and a test now fails if the flaw comes back. The other two rules do not use that setting.
 
 None of these proofs says the engine still makes progress. That is the job of the hang check, which reruns on the whole
 engine after every rewrite. It is a search over who waits for whom, **not a proof**. It assumes legal descriptors (not
-zero length), and can raise a false alarm.
+zero length), and can raise a false alarm. For the overlapped write engine:
+
+- It assumes, and prints, that every burst has at least one data beat. For the plain engine it derives this.
+- It was run at one configuration (16-bit address, 32-bit data).
+- It errs on the safe side: a variant whose address waits for the last data beat is refused as undecided, though it ran in simulation.
+- It does catch a real hang: with a wait planted and one buffer entry it reports a hang, and the simulation hangs. With two entries
+  neither does.
+
+## `overlap` on the write engine: what it gained
+
+The engine sends a burst's address and its data. The "before" form sends the address first, then the data; the rule lets the
+data start without waiting. Bench cycles, 32-bit data, seed 1:
+
+| original | plain G-form | split by hand ("before") | after `overlap` |
+|---|---|---|---|
+| 58042 | 97842 | 101772 | 99751 |
+
+Over all 36 runs (4 configurations, 3 seeds, 3 memory behaviours) the rule takes 1.7-2.6% off the split form, but the result is
+still 0.3-2.2% *slower* than the plain G-form engine, which does both steps in one action. The rule wins back about half of
+what the split cost. **So this shows that the method carries over, not that it makes this engine faster.** All 36 runs give the original's traces.
 
 ## What was only simulated or measured
 
@@ -82,7 +107,7 @@ zero length), and can raise a false alarm.
 - **Combined rules:** each rule is proved by itself. That the two work together rests on the bench and the hang check, not on a proof.
 - **Measured:** area and period, as described above. Five recipes agreeing by chance has odds of about 1 in 16, so small gains are
   weak evidence.
-- **Not tried:** placing `overlap`, or the original with shallow FIFOs on the bench.
+- **Not tried:** placing `overlap`, the area and period of the overlapped write engine, or the original with shallow FIFOs on the bench.
 
 ## A rewrite that is right by itself, and refused
 
@@ -100,26 +125,27 @@ The unmodified engine is safe with one entry. This shows what the check can catc
 | the checker (`rules/check.py`) | this repo's folders and the `rd_`/`wr_` file names |
 | the hang check (`checks/hang/`) | the list of modules, which pins are which AXI channel, AXI's own rules, and three assumptions about the read engine |
 
-By use the picture is less general. `carry_select` and `buffer` work on both engines. **`overlap` works on one module.** Its
-"before" was made for the pilot by undoing an overlap the model already had. The write engine, split by hand to give it a
-second chance, was refused: its proof needs facts about reachable states, which the rule cannot find by itself.
+By use: `carry_select` and `buffer` work on both engines as they are. `overlap` works on one module of each engine, with no change
+between them, **but both "before" files were made by hand for the pilot.** It needs a step that waits for a "done" flag, and no file
+in the current model has one. Its use would be on designs first written step by step. Making the write engine pass also meant
+extending the proof and the hang check. Those changes are general, but a third module may need more.
 
-## Recommendation: continue, with `overlap` on a second module
+## Recommendation: keep the three rules as tools, do not build a rewrite system yet
 
-Placement was the first test, and it passed: there is a real choice, reached by proved steps only. Keep the plain engine for
-smallest area, add `carry_select` for clock period at 64 bits, or use both rules for about half the time per 4 KB read.
+The last stage asked if the harder kind of rewrite carries over to a second module with nothing typed in. It does. But the
+measured gains all come from the two simpler rules, so there is no case yet for a system that searches for and schedules rewrites. For
+use today: the plain engine for smallest area, `carry_select` for clock period at 64 bits, or `carry_select` with
+deeper data buffers for about half the time per 4 KB read.
 
-That justifies the two rules, but both are well-known edits that a designer could make by hand. Whether a *system* of rewrites is worth
-building depends on the harder kind, so:
+If the work goes on, aim where cycles are still lost: random stalls, where our best engines need 1.11 times the original's.
 
-1. **Next: make `overlap` work on the write engine**, with no facts typed in for that design. The proof must find by itself which states
-   can be reached. *Main risk:* this may not work. *Stop rule:* if the write engine is not accepted after five work steps, record why and stop.
-   Facts written by hand do not count as success.
-2. **Alternative, safer and smaller: a rule for deep, cheap buffers** (storage in latches or a RAM instead of flops). It would attack
-   the 1.11 times cycles under stalls and the 23-33% area. *Main risk:* how much depth helps is not measured, and it says
-   little about the rewrite idea.
-
-If step 1 fails, keep `buffer`, `carry_select` and the hang check as stand-alone tools and do not build a rewrite system.
+1. **Recommended: measure what more depth buys.** `buffer` already accepts 4 and 8 entries on the read data channel, so this needs
+   no new rule: apply, bench, and measure area at 4 and 8 entries on the data channels. Go on to a rule that
+   stores deep buffers in latches or a RAM, to save area, only if depth recovers at least half of the 11%. *Main risk:* depth may not
+   be the cause. It is a guess, from the original's 32-entry FIFOs.
+2. **Alternative: try `overlap` on a design first written step by step**, where it has something to gain. *Main risk:* it
+   needs a new subject, and the proof may need more work for it.
+3. **Or stop here.** The three rules, the bench and the hang check stand by themselves.
 
 ## Check it yourself
 
@@ -127,6 +153,7 @@ With the tools on the path (`direnv allow`, or `packages/{python,yosys,verilator
 
 ```
 python -m pytest -q rules                                              # accepts and refusals of each rule
+python rules/check.py rules/overlap rules/overlap/example/wr_eng.sv --at beat   # overlap on the write engine
 checks/hang/run.sh                                                     # 13 cases with known verdicts
 python checks/ppa/run.py --aw 32 --dw 32                               # area, period, cycles; also --aw 64 --dw 64
 python checks/ppa/run.py --rule both                                   # the two rules together
