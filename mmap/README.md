@@ -190,6 +190,21 @@ regs_system.cpu.m_axi reads
 The adapter cuts a burst into words, and a route is one access in, one out. So the adapter's map also states that software sends only single words
 to the registers. A burst is reported by that map (`a_came_in`; tried with a read), although the hardware would carry it out.
 
+**Can the interrupt still be high after the handler's clearing write?** Not from the copy it cleared. Only a second copy can do it: one that ends on
+the very edge of the clear, or before the answer is taken. The rule for software: clear `done` before starting the next copy. Then `irq` is low when
+the answer comes, and stays low until that next copy ends. (With two copies ended before one clear, software sees one interrupt for both.)
+The `interrupt` check, with `mmap/regs/irq.py` and `tb_irq.sv`:
+
+- Proved with z3, for runs of any length, on one clock cycle of the lifted model: the clearing write is answered OKAY and `irq` is low from that edge
+  unless a copy ends on it; done rises only when a copy ends; a copy that ends always sets done; there is one copy exactly while busy; the rule above.
+- From the IR: the actions with their guards, values and order, and the reset values. From the elaborated design, as the IR lacks them: the numbers behind
+  names like `STATUS`, the fields of an item, and the assignment to `irq`, which is outside the core.
+- By hand: how a one-item channel behaves, and that the DMA reports the end of each copy it was given once. "One copy" and the rule rest on the latter.
+- Simulated: the end of a second copy on each of 13 edges around the clear, with the answer taken at once and late, and no second copy. `irq` is as
+  predicted, and the model agrees with the registers and channels in every cycle.
+- It can fail: a clear ignored while busy, a `START` that ignores busy, and `finish` placed before `write` each make exactly one statement false. The
+  last one loses an interrupt in simulation too.
+
 Limits: the map has no names for registers, only the number the decoder gives. That the block uses the decoder's result correctly is
 only simulated. The front end takes no pins but clock and reset, so `irq` is made outside the core, from the core's state.
 

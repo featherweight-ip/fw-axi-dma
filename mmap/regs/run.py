@@ -5,6 +5,8 @@
 - moved: one register is moved by editing the map and nothing else; decoder and extracted map follow together
 - untied: a decoder that is not fed from the port's address does not count as the port's map, and the port is named
 - lifts: the front end takes the block's behaviour, `dma_regs_core`, as guarded actions
+- interrupt: can irq still be high after the clearing write is answered? Proved on the lifted model (irq.py), agreed by simulation (tb_irq.sv),
+  and false in three wrong versions of the block
 - system: the CPU starts the DMA through its registers and gets the interrupt (tb_system.sv), and no map complains except about a burst to the
   registers; what each initiator reaches, computed from the design, ends in the registers for the CPU and never for the DMA
 - synthesis: yosys takes the block without a warning or a latch"""
@@ -15,6 +17,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import harness  # noqa: E402
+import irq  # noqa: E402
 from extract import extract  # noqa: E402
 from harness import LIB, REPO, RTL, VENDOR, need, sh, simulate  # noqa: E402
 from reach import dump, look, reach  # noqa: E402
@@ -82,19 +85,77 @@ def untied():
 
 
 def lifts():
-    import pyslang
-    from fw.hdl.fe.sv.pform import _simple_type
-    from zuspec.fe.sv.module_mapper import ModuleMapper
-    c = pyslang.ast.Compilation()
-    for f in BLOCK:
-        c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(Path(f).read_text(), Path(f).name))
-    top = next(i for i in c.getRoot().topInstances if i.name == "dma_regs")
-    mapper = ModuleMapper(_simple_type)
-    ir = mapper.map(next(m for m in top.body if m.name == "core"))
-    need(ir is not None, f"{[e.message for e in mapper.reporter.errors][:3]}")
+    ir = irq.lift(BLOCK)[0]
     names = [s.pragmas["fw_action"] for s in ir.proc_blocks[0].body if "fw_action" in getattr(s, "pragmas", {})]
     need(names == ["write", "read", "finish"], f"actions: {names}")
     return f"actions {', '.join(names)}; {len(ir.api_endpoints)} channels"
+
+
+FINISH = re.search(r"      // After `write`.*?\n      end\n", (HERE / "dma_regs.sv").read_text(), re.S).group()
+# Designs in which one of the statements of irq.py is false: what to change in dma_regs.sv, and which statements must fail.
+WRONG = dict(
+    ignored=([("w.item.data[0]) done <=", "w.item.data[0] && !busy) done <=")], {"clears"}),         # no clear while a copy runs
+    lost=([(FINISH, ""), ("      if (aw.has && w.has", FINISH + "      if (aw.has && w.has")], {"kept"}),    # `finish` before `write`
+    two_copies=([("ok = !busy && ", "ok = ")], {"one copy"}))                                          # START does not look at busy
+
+
+def irq_cases(name, files, m):
+    """Runs tb_irq.sv; the model must agree in every cycle. ([(end of the second copy, answer taken, irq: first, when taken, last)], cycles)"""
+    log = simulate(OUT / name, "tb_irq", [*files, str(HERE / "tb_irq.sv")])
+    bad = re.findall("BAD.*|.*%Error.*", log)
+    need(not bad, f"{name}: {bad[:3]}")
+    cycles = 0
+    for part in filter(None, (re.findall("^T (.*)", x, re.M) for x in log.split("RESET\n"))):
+        rows = []
+        for line in part:
+            v = iter(int(x, 16) for x in line.split())
+            row = {n: next(v) for n in ("irq", *m.registers)}
+            for c in m.consumed:
+                row[f"{c}.has"], item, row[f"{c}.moves"], new = (next(v) for _ in range(4))
+                for f, bits in reversed(m.items[c].items()):                # packed: the last field is lowest
+                    row[f"{c}.item{f}"], row[f"{c}.new{f}"] = item % 2**bits, new % 2**bits
+                    item, new = item >> bits, new >> bits
+            for c in ("b", "r", "rd_desc", "wr_desc"):
+                row[f"{c}.room"], row[f"{c}.moves"] = next(v), next(v)
+            need(next(v, None) is None, "a trace line is too long")
+            rows.append(row)
+        differs = irq.follows(m, rows)
+        need(not differs, f"{name}: model and simulation differ, {differs}")
+        cycles += len(rows)
+    return [tuple(map(int, c)) for c in re.findall(r"CASE (-?\d+) (\d+) (\d) (\d) (\d)", log)], cycles
+
+
+def interrupt():
+    m = irq.Model(BLOCK)
+    asked, both = irq.questions(m)
+    need(all(ok for _, _, ok, _ in asked), f"false: {[(n, d) for n, _, ok, d in asked if not ok]}")
+    run = irq.first(m, both)
+    need(run, "no run found in which a copy ends on the edge of the clearing write")
+    (OUT / "interrupt.txt").write_text("\n".join([*(f"holds: {text}" for _, text, _, _ in asked),
+                                                  "irq stays high, as a second copy ends on the same edge:", *irq.story(m, run)]) + "\n")
+    cases, cycles = irq_cases("interrupt", BLOCK, m)
+    never = 999
+    need(len(cases) == 28 and {0, 1, never} <= {c[0] for c in cases}, f"cases: {cases}")
+    for end, taken, at_first, at_taken, last in cases:
+        # irq when the answer is first there: high if the copy ended on the clearing edge itself; when it is taken: or since.
+        want = end == 0, 0 <= end < taken, 0 <= end < never
+        need((at_first, at_taken, last) == want, f"second copy ends {end} after the clear, answer taken after {taken}: {at_first, at_taken, last}")
+    for name, (changes, false) in WRONG.items():
+        files = edited(name, *changes[0])
+        for old, new in changes[1:]:
+            text = Path(files[-1]).read_text()
+            need(text.count(old) == 1, f"{name}: the text to change is not there once")
+            Path(files[-1]).write_text(text.replace(old, new))
+        wrong = irq.Model(files)
+        got = {n for n, _, ok, _ in irq.questions(wrong)[0] if not ok}
+        need(got == false, f"{name}: false are {got}, not {false}")
+        if name == "lost":
+            lost = [c for c in irq_cases(name, files, wrong)[0] if c[0] == 0]
+            need(lost and not any(c[4] for c in lost), f"no interrupt is lost in simulation: {lost}")
+    high = sum(c[3] for c in cases)
+    return (f"{len(asked)} statements proved on the lifted model: irq is low after the clearing write unless a second copy ends; "
+            f"simulated: {len(cases)} cases, irq high in {high}, as predicted, {cycles} cycles equal to the model; "
+            f"{len(WRONG)} wrong blocks are found, one loses an interrupt in simulation too")
 
 
 def system():
@@ -138,4 +199,4 @@ def synthesis():
 
 
 if __name__ == "__main__":
-    sys.exit(harness.main(OUT, [block, moved, untied, lifts, system, synthesis], sys.argv[1:]))
+    sys.exit(harness.main(OUT, [block, moved, untied, lifts, interrupt, system, synthesis], sys.argv[1:]))
