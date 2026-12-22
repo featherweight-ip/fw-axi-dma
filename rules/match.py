@@ -113,7 +113,8 @@ def find(before, text):
         if r:
             j, b = r
             s, e = t[i].start, t[j - 1].end
-            out.append(Match(s, e, text.count("\n", 0, s) + 1, action_at(t, i),
+            opens = j - i > 3 and [x.text for x in t[j - 3:j - 1]] == ["begin", ":"]     # the match is a block's head
+            out.append(Match(s, e, text.count("\n", 0, s) + 1, t[j - 1].text if opens else action_at(t, i),
                              {n: text[t[x].start:t[y - 1].end] for n, (x, y) in b.items()}, text[s:e]))
         i = r[0] if r else i + 1
     return out

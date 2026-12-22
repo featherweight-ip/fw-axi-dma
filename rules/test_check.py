@@ -8,7 +8,7 @@ import pytest
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import check                    # noqa: E402
-from match import fill, find    # noqa: E402
+from match import fill, find, lex    # noqa: E402
 
 RD, WR = (HERE.parent / "model/gform" / f for f in ("rd_addr.sv", "wr_eng.sv"))
 RULE = """
@@ -139,6 +139,61 @@ def test_operand_that_is_wider_in_place_is_refused(carry):
     # 13 bits of sum here, but W'((...)) in after.sv would keep only 12
     rc, out = carry(RD, "-D", "AW=32", edit=[("addr + AW'(b);", "addr + (addr[11:0] + b[11:0]);")])
     assert rc == 1 and "12 bits by itself, 32 bits here" in out
+
+
+BEFORE = HERE / "overlap/example/rd_addr.sv"
+
+
+@pytest.fixture
+def overlap(tmp_path, capsys):
+    """The overlap rule on the before form, after replacing some of its text."""
+    def go(*args, edit=(), at="start"):
+        text = BEFORE.read_text()
+        for old, new in edit:
+            assert text.count(old) == 1
+            text = text.replace(old, new)
+        (tmp_path / BEFORE.name).write_text(text)
+        rc = check.main([str(HERE / "overlap"), str(tmp_path / BEFORE.name), "--at", at, *args])
+        return rc, capsys.readouterr().out
+    return go
+
+
+@pytest.mark.parametrize("args", [("AW=16",), ("AW=32", "UNAL=1"), ("AW=64", "DW=64")], ids=" ".join)
+def test_overlap_accepted_and_gives_the_g_form(overlap, tmp_path, args):
+    new = tmp_path / "new.sv"
+    rc, out = overlap(*(x for a in args for x in ("-D", a)), "-o", str(new))
+    assert rc == 0 and "proved" in out and "from any pair of related states" in out and "ACCEPTED" in out
+    code = lambda t: [x.text for x in lex(t)]
+    assert code(new.read_text()) == code(RD.read_text())
+
+
+@pytest.mark.parametrize("edit, why", [
+    ([("left == 0 && cmd_done", "left == 0")], "counterexample"),               # finish does not wait for the command
+    ([("tag: d.tag", "tag: addr[7:0]")], "items on cmd"),                       # the command reads what start writes
+    ([("run  <= 1'b1;", "run  <= 1'b1; cmd_done <= 1'b0;")], "items on cmd"),   # start clears the flag
+    ([("!cmd_done && cmd.room", "!cmd_done")], "loaded without room"),
+], ids=["finish", "payload", "flag", "room"])
+def test_unsafe_overlap_gets_a_counterexample(overlap, edit, why):
+    rc, out = overlap(edit=edit)
+    assert rc == 1 and "proof failed" in out and why in out
+
+
+def test_finish_may_not_stop_waiting(overlap):
+    rc, out = overlap(at="finish")
+    assert rc == 1 and "proof failed" in out and "counterexample" in out
+
+
+def test_overlap_that_changes_an_item_gets_a_counterexample():
+    from stream import prove_overlap
+    d, new = check.Design(BEFORE, {"RV_BUF": 1}), RD.read_text()
+    assert prove_overlap(d, d.text, new, "cmd_done").status == check.PROVED
+    p = prove_overlap(d, d.text, new.replace("bubble: c_off != 0", "bubble: c_off == 0"), "cmd_done")
+    assert p.status == check.FAILED and "items on cmd: the first differs" in p.detail
+
+
+def test_overlap_that_never_happens_proves_nothing(overlap):
+    rc, out = overlap(edit=[("desc.has && !run", "desc.has && !desc.has"), ("run && left != 0 &&", "run && !run &&")])
+    assert rc == 1 and "this never happens" in out
 
 
 def test_never_writes_into_the_reference(run):

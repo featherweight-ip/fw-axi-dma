@@ -62,12 +62,16 @@ def prove(site): return Proof(status, what, detail)
 - `prove_at` looks at one cycle, from any state. A fact that needs history (an invariant) is refused, and the
   counterexample may start in a state the engine never reaches; the checker says so.
 - An operand written `$x:any` does not get the width check on `(...)`.
-- `prove_comb` covers rewrites inside one cycle. A rewrite that moves work between cycles needs a proof per channel (same
-  items, same order), which does not exist yet.
+- `prove_comb` covers rewrites inside one cycle. `prove_overlap` (`stream.py`) covers one kind that moves work between
+  cycles: later work no longer waits for an action's done flag. Per channel it proves the same items in the same order, not
+  the cycle times, not the order between channels, and not that the engine still makes progress.
+- `prove_overlap` needs rv_if ports only, one clock and reset, one `load` or `pop` call per channel, and no memories; it
+  refuses anything else. A transfer cut off by a reset is not compared.
 - The matcher, slang, yosys and z3 are trusted.
 
 ## Rules
 
 | rule | state |
 |---|---|
+| `overlap` | accepted on `overlap/example/rd_addr.sv` (`--at start`), and gives `model/gform/rd_addr.sv` back: AW 16, 32 and 64. The relation between the two forms is made from the action and its flag; nothing about `rd_addr` is typed in. One module so far. No clear speed gain on the bench |
 | `carry_select` | accepted on both engines with K=13, S=6: AW and DW 32 and 64, aligned and unaligned. Refused with K=6 at DW=32: a burst can be 64 bytes. Both engines rewritten: the original's traces and the G-form's cycle counts at AW 16 (also strict) and 32, DW 32 and 64, aligned and unaligned, 3 seeds; hang report the same as before the rewrite |

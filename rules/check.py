@@ -194,7 +194,8 @@ class Widths(dict):
 
 
 class Design:
-    """The engine that a module file belongs to: every file beside it, from the same types package."""
+    """The engine that a module file belongs to: every file beside it, from the same types package. A module that is not
+    beside it comes from model/gform."""
 
     def __init__(self, path, defines):
         self.path, self.defines = Path(path).resolve(), defines
@@ -202,7 +203,7 @@ class Design:
         self.top = f"{side}_eng_top"
         model = ROOT / "model"
         self.files = [model / "rv_if.sv", model / f"{self.top}_types_pkg.sv"] \
-            + sorted(self.path.parent.glob(f"{side}_*.sv"))
+            + sorted({f.name: f for d in (model / "gform", self.path.parent) for f in d.glob(f"{side}_*.sv")}.values())
         self.text = self.path.read_text()
 
     def with_before(self, m, stmts):
@@ -210,6 +211,10 @@ class Design:
         if not re.search(r"(;|\bend)$", m.text):
             raise Unsupported("the match is not a whole statement")
         return f"{self.text[:m.start]}begin {stmts} {m.text} end{self.text[m.end:]}"
+
+    def rewritten(self, m, after, bind):
+        """The file with the match replaced by after.sv."""
+        return self.text[:m.start] + fill(after, bind, avoid=self.text) + self.text[m.end:]
 
     def alone(self, m, names):
         """{name: bits} of each $x read by itself. In place, `(p + q)` grows to the width around it; in a cast it does not."""
@@ -320,7 +325,7 @@ def check(rule, design, m, params, say=print):
     if p.status != PROVED:
         bad.append(f"proof {p.status}")
 
-    text = design.text[:m.start] + fill(rule.after, site.bind, avoid=design.text) + design.text[m.end:]
+    text = design.rewritten(m, rule.after, site.bind)
     try:
         old, new = design.contract(), design.contract(text)
         for what, a, b in zip(("waits", "buffers"), old, new):
