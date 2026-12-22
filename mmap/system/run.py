@@ -109,6 +109,11 @@ def search():
             (0x12000, 0x1ffff, None, "b.0", True), (0x20000, 0x3ffff, None, "a.1", False), (0x40000, 0x40fff, "ram.s", 0, False),
             (0x41000, 0xffffffff, None, "a.1", False)]
     need(got == want, f"got {got}")
+    # Unchanged, or moved: only the first is a slice, and hands the ANY behind it on to the initiator.
+    for to in (None, 0x1000):
+        ir = maps(("a", "cpu", "x", ("route", 32, [("ROUTE", 0, 32, 0, to)], ["b"])), ("b", "x", "ram", ("watch", 32, [("MEM", 0, 13, 0)], [])))
+        first = next(iter(reaches(ir)["cpu.m", "rd"]))
+        need((list(ir.passes()), first.hi, first.at) == ((["a"], 0x1fff, 0) if to is None else ([], 0xfff, 0x1000)), f"to {to}: {first}")
     try:
         loop = reaches(maps(x1, ("b", "x1", "x2", ("route", 32, [("ROUTE", 0, 16, 0)], ["b"])), ram))
     except ValueError as e:
@@ -203,9 +208,9 @@ def wrong(system, results):
 
 def compare(name, params=(), **where):
     system, results = probe(name, params, **where)
-    for i, d, a, (target, _), said in results:      # a decode error is reported by the map that the computed one names, with its address, and nothing else is
-        by = next(p.by for p in system[i, d] if p.lo <= a <= p.hi)
-        want = [] if target else [("Warning", by, "a_hole", f"access at {a:016x}")]
+    for i, d, a, (target, _), said in results:      # a decode error is reported by the map that the computed one names, with the address it has there, and nothing else is
+        p = next(p for p in system[i, d] if p.lo <= a <= p.hi)
+        want = [] if target else [("Warning", p.by, "a_hole", f"access at {p.at + a - p.lo:016x}")]
         need(len(said) == len(want) and all(s[:3] == w[:3] and s[3].startswith(w[3]) for s, w in zip(said, want)), f"{i} {d} {a:#x}: {said}")
     bad = wrong(system, results)
     need(not bad, f"{len(bad)} accesses end elsewhere than computed, first: {bad[0][0]} {bad[0][1]} {bad[0][2]:#x}" if bad else "")

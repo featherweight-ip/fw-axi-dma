@@ -55,7 +55,7 @@ def walk(ir, net, lo, hi, at, path=(), said=()):
                 yield Piece(lo, first - 1, None, at, m.inst, path=path)
             at += first - lo
             if r.kind == "ROUTE":
-                yield from walk(ir, m.outs[r.port], first, last, at, path, said)      # a translating route would change `at` here
+                yield from walk(ir, m.outs[r.port], first, last, at if r.to is None else r.to + at - r.base, path, said)
             else:
                 yield Piece(first, last, ends(ir.links[net], "target") or m.inst, at, m.inst, r.kind, path)
             at, lo = at + last + 1 - first, last + 1

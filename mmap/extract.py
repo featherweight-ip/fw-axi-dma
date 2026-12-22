@@ -17,7 +17,7 @@ import pyslang
 from pyslang import ast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from regions import regions  # noqa: E402
+from regions import param, regions  # noqa: E402
 
 SK, EK = ast.SymbolKind, ast.ExpressionKind
 FORMS = {"mmap_watch": "watch", "mmap_none": "none", "mmap_route": "route", "mmap_decode": "decode"}
@@ -32,9 +32,10 @@ class Region:
     base: int
     size: int           # 2**size bytes
     port: int
+    to: int | None = None       # ROUTE: the address `base` has behind the port; None: the same
 
     def __str__(self):
-        to = f" -> port {self.port}" if self.kind == "ROUTE" else ""
+        to = f" -> port {self.port}" + ("" if self.to is None else f" at {self.to:#x}") if self.kind == "ROUTE" else ""
         return f"{self.kind:5} {self.base:#010x}..{self.base + (1 << self.size) - 1:#010x}{to}"
 
 
@@ -84,7 +85,7 @@ class LocalMaps:
         slice. Both links carry the same accesses, so a map on either is true of both."""
         routes = [m for m in self.maps.values() if m.form == "route" and m.link]
         fed = [net for m in routes for net in m.outs]
-        return {m.link: m for m in routes if len(m.outs) == 1 and [(r.kind, r.base, r.size) for r in m.regions] == [("ROUTE", 0, m.bits)]
+        return {m.link: m for m in routes if len(m.outs) == 1 and [(r.kind, r.base, r.size, r.to) for r in m.regions] == [("ROUTE", 0, m.bits, None)]
                 and fed.count(m.outs[0]) == 1 and [r.link for r in routes].count(m.link) == 1}
 
     def chain(self, net, bits=0):
@@ -319,7 +320,9 @@ class Extractor:
 
     def map(self, inst):
         path, form, ports = inst.hierarchicalPath, FORMS[inst.definition.name], self.ports(inst)
-        regs = [] if form == "none" else [Region(*r) for r in regions(ast, inst) if r[0] != "OFF"]
+        add = int(param(ast, inst, "ADD")[1].value) if form == "route" else 0           # 64 bits for each region, that of region 0 lowest
+        add = lambda i, base, add=add: (base + (add >> 64 * i)) % (1 << 64)             # noqa: E731
+        regs = [] if form == "none" else [Region(*r, None if add(i, r[1]) == r[1] else add(i, r[1])) for i, r in enumerate(regions(ast, inst)) if r[0] != "OFF"]
         m = self.ir.maps[path] = LocalMap(path, form, sorted(regs, key=lambda r: r.base), 64)
         if form == "decode":
             self.decoder(m, self.nets.symbol(ports["addr"].internalSymbol))

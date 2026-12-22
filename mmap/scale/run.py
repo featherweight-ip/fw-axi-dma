@@ -1,11 +1,15 @@
-"""A second crossbar level.   python mmap/scale/run.py [check ...]
+"""A second crossbar level, and a bridge that translates addresses.   python mmap/scale/run.py [check ...]
 
 `cluster.sv` is two RAMs behind a crossbar of their own, with the pins of one RAM. It takes a RAM's place in copies of mmap/system/system.sv. What each initiator
-reaches is computed by the unchanged reach.py, and compared with single accesses in simulation, as `reach` in mmap/system/run.py does.
+reaches is computed by reach.py, and compared with single accesses in simulation, as `reach` in mmap/system/run.py does.
 
 - two_levels: the cluster instead of RAM 1; no map statement of the system is edited or added
 - twice: a cluster behind each port; again none, the cluster's maps serve both
-- missed: a map at the second level that is stale or not there is named; a cluster whose windows are not where its port's window is, is not"""
+- missed: a map at the second level that is stale or not there is named; a cluster whose windows are not where its port's window is, is not
+- translated: `axi_translate.sv` before the cluster, which then sits at address 0 and is seen with its two halves exchanged
+- reused: the same cluster twice, same windows, each behind a bridge of its own
+- bad_bridge: a bridge that does not do what its map says, has no map, or moves a region where it cannot go"""
+import re
 import sys
 from pathlib import Path
 
@@ -20,7 +24,7 @@ from reach import reach  # noqa: E402
 
 OUT = original.OUT = REPO / "rundir/mmap/scale"
 DMA = original.DMAS["original"][0]
-CLUSTER = HERE / "cluster.sv"
+CLUSTER, BRIDGE = HERE / "cluster.sv", HERE / "axi_translate.sv"
 TEXT = (HERE.parent / "system/system.sv").read_text()
 LOOP = "  for (genvar m = 0; m < 2; m++) begin : ram\n"
 RAMS = TEXT[TEXT.index(LOOP):TEXT.rindex("endmodule")]
@@ -35,14 +39,28 @@ def cluster(port, name, base=""):
         .replace("+: 16]", "+: 32]") + "\n"
 
 
-def design(name, *edits, inside=()):
-    """The files, with these edits to system.sv, and those `inside` to cluster.sv."""
-    files, text = original.planted(name, *edits), CLUSTER.read_text()
-    for old, new in inside:
-        need(text.count(old) == 1, f"{name}: {old!r} is there {text.count(old)} times")
-        text = text.replace(old, new)
-    (OUT / f"{name}.cluster.sv").write_text(text)
-    return [*files[:-1], str(OUT / f"{name}.cluster.sv"), files[-1]]
+def bridged(port, name, regions, base=""):
+    """A cluster as RAM `port`, with a bridge before it. regions: [(first address, size as a power of two, what is added)]"""
+    rows = [f"'{{ROUTE, 64'h{at:x}, 7'd{size}, 8'd0}}" for at, size, _ in reversed(regions)]
+    adds = [f"{'-' if add < 0 else ''}64'h{abs(add):x}" for *_, add in reversed(regions)]
+    pins = re.findall(r"\.s_axi_(\w+)\(m_axi_\w+\[m\*?(\d*)", RAM)
+    old = cluster(port, f"{name}_bridge").replace("cluster ", f"axi_translate #(.ID_WIDTH(9), .N({len(regions)}),\n      .MAP('{{{', '.join(rows)}}}), .ADD({{{', '.join(adds)}}})) ", 1)
+    ours = ", ".join(f".m_axi_{s}({name}_{s})" for s, _ in pins)
+    return "".join(f"  logic [{32 if s.endswith('addr') else n or 1}-1:0] {name}_{s};\n" for s, n in pins) + old.replace(");\n", f",\n      {ours});\n") \
+        + f"  cluster {base}{name} (.clk, .rst, {', '.join(f'.s_axi_{s}({name}_{s})' for s, _ in pins)});\n"
+
+
+def design(name, *edits, inside=(), bridge=()):
+    """The files, with these edits to system.sv, those `inside` to cluster.sv, and those to the `bridge`."""
+    files, ours = original.planted(name, *edits), []
+    for source, changes in ((CLUSTER, inside), (BRIDGE, bridge)):
+        text = source.read_text()
+        for old, new in changes:
+            need(text.count(old) == 1, f"{name}: {old!r} is there {text.count(old)} times")
+            text = text.replace(old, new)
+        ours.append(OUT / f"{name}.{source.name}")
+        ours[-1].write_text(text)
+    return [*files[:-1], *map(str, ours), files[-1]]
 
 
 def one(name, **where):
@@ -107,5 +125,63 @@ def missed():
     return out + "\n    a cluster whose windows are outside its port's window: NOT an error, no map is wrong; the computed map shows that nobody reaches it"
 
 
+
+# What initiators see at 0x4_0000 and 0x6_0000, the cluster has at 0x2_0000 and 0.
+HALVES = [(0x40000, 17, -0x20000), (0x60000, 17, -0x60000)]
+
+
+def one_bridged(name, regions=HALVES, **where):
+    return design(name, (LOOP, bridged(1, "cluster", regions, "#(.BASE(32'h0)) ") + LOOP.replace("m < 2", "m < 1")), **where)
+
+
+def translated():
+    files = one_bridged("translated")
+    need(map_text(Path(files[-1]).read_text()) == map_text(TEXT), "the map statements of the system have changed")
+    system, _, text = original.compare("translated", WINDOW, files=files, base=files)
+    ram, half, first = (0x10000, 0x1ffff, "ram[0]", 0), (0x40000, 0x47fff, "cluster.ram[1]", 0), (0x60000, 0x6ffff, "cluster.ram[0]", 0)     # by hand, see two_levels
+    want = {("cpu", "rd"): [ram, half, first], ("cpu", "wr"): [ram, first], ("dma", "rd"): [ram, half, first], ("dma", "wr"): [first]}
+    got = {k: windows(system, *k) for k in want}
+    need(got == want, f"{got}")
+    return f"all map statements of the system unchanged, none added; the bridge has its two regions as parameters\n      {text}"
+
+
+def reused():
+    # Both clusters are as cluster.sv has them, at 0x4_0000: `missed` shows that without bridges nobody reaches the first.
+    where = [("low", 0x80000), ("high", 0x100000)]
+    files = design("reused", (RAMS, "".join(bridged(i, n, [(at, 18, 0x40000 - at)]) for i, (n, at) in enumerate(where))))
+    system, _, text = original.compare("reused", ["M_ADDR_WIDTH=64'h00000012_00000012", "M_BASE_ADDR=64'h00100000_00080000"], files=files, base=files)
+    got = windows(system, "cpu", "rd")
+    want = [w for n, at in where for w in ((at, at + 0xffff, f"{n}.ram[0]", 0), (at + 0x20000, at + 0x27fff, f"{n}.ram[1]", 0))]
+    need(got == want, f"{got}")
+    return text
+
+
+def bad_bridge():
+    # The logic drops the upper address bits instead of adding: right for the second half, but the first ends in the second's place.
+    good, files = one_bridged("good"), one_bridged("drops", bridge=[("32'(64'(addr) + ADD[i])", "addr & 32'h1_ffff")])
+    system, results = original.probe("drops", WINDOW, files=files, base=good)
+    bad = original.wrong(system, results)
+    need(bad and {a >> 16 for *_, a in bad} == {4}, f"these end elsewhere: {bad}")
+    for i, d, a, _, said in results:
+        errors = {m[1:3] for m in said if m[0] == "Error"}
+        mine = (f"system.cluster_bridge.through.{d}", "a_same")
+        need(((mine in errors) == (a >> 17 == 2)) and all(m[0].startswith("system.cluster_bridge.through.") for m in errors), f"{i} {d} {a:#x}: {said}")
+    out = f"\n    a bridge that drops address bits: extraction: silent\n      simulation: {len(bad)} of {len(results)} accesses end elsewhere than computed, each reported by the bridge's map (a_same)"
+
+    through = re.search(r"  mmap_axi_through .*;\n", BRIDGE.read_text())[0]
+    errors = extract([*DMA, *one_bridged("bridge_no_map", bridge=[(through, "")])], "system", params=WINDOW).errors
+    need(len(errors) == 4 and all(e.startswith("system.cluster_bridge.") for e in errors), f"no map: {errors}")
+    out += f"\n    a bridge without its map: extraction: {errors[0]} (and {len(errors) - 1} more)"
+
+    for what, add in (("out of the address space", -0x80000), ("by less than 4 KB", 0x800)):
+        try:
+            extract([*DMA, *one_bridged("nowhere", [(0x40000, 18, add)])], "system", params=WINDOW)
+        except RuntimeError as e:
+            out += f"\n    a region moved {what}: elaboration stops ({e})"
+        else:
+            need(False, f"a region moved {what} is accepted")
+    return out
+
+
 if __name__ == "__main__":
-    sys.exit(harness.main(OUT, [two_levels, twice, missed], sys.argv[1:]))
+    sys.exit(harness.main(OUT, [two_levels, twice, missed, translated, reused, bad_bridge], sys.argv[1:]))

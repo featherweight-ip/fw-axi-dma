@@ -38,9 +38,9 @@ ports, the unmodified `axi_crossbar` and two RAMs; `mmap/example/decode.sv` show
 | `mmap_axi_view` | turns the address channels of one AXI interface into accesses |
 | `mmap_watch` | passive map of one interface: every access lies in one region |
 | `mmap_none` | the explicit "none": this interface never carries an access |
-| `mmap_route` | passive route: an access leaves through the port the map names, address unchanged |
+| `mmap_route` | passive route: an access leaves through the port the map names, at the same address or, with `ADD`, a fixed distance per region away |
 | `mmap_axi_crossbar` | the map of an `axi_crossbar`, from the same parameters and connections: nothing is typed twice |
-| `mmap_axi_through` | the map of a component that hands on every access unchanged, such as a register slice; no addresses to give |
+| `mmap_axi_through` | the map of a component that hands on every access unchanged, such as a register slice; no addresses to give. With `MAP` and `ADD`: of a bridge that translates |
 | `mmap_rules` | inside every map: misaligned or overlapping regions stop elaboration |
 
 An initiator whose addresses software decides (a DMA) gets a map with one region of kind `ANY`, not `mmap_none`.
@@ -52,7 +52,7 @@ with default windows; nine wrong maps, each caught by the assertion meant for it
 Limits:
 
 - The assertions are checked in simulation only: they see the traffic that occurs, and nothing is proved for all traffic.
-- "Address unchanged" compares the sums of the addresses that came in and left whenever none is on its way, not one by one.
+- The address an access leaves with is checked by comparing the sums of the addresses that should leave and that left whenever none is on its way, not one by one.
 - An access that enters and never leaves or gets an answer is not reported: there is no time limit in the map.
 - `M_SECURE` is refused. The AXI view reports what an access covers; it is not an AXI protocol checker.
 
@@ -151,8 +151,8 @@ configuration end where computed, or are refused with a decode error and touch n
 crossbar itself, so RAM 1 is seen at two addresses. The same results held against a wrong map differ exactly where that map is wrong.
 
 Limits: the edges are all tried, the inside of a range only in samples; single aligned words only, one at a time, with a reset before each (the
-crossbar does not recover from a decode error, see above). Address translation has no form in the local maps yet. Two levels, repetition and loops
-are checked on maps made by hand (`search`), not on a design. `packed` and `reach` use verilog-axi's DMA, not the G-form.
+crossbar does not recover from a decode error, see above). Loops are checked on maps made by hand (`search`), not on a design; for two levels and
+translation in a design see below. `packed` and `reach` use verilog-axi's DMA, not the G-form.
 
 Seen on the way: when software tells the DMA to copy from a hole, the DMA reports the read as failed (error 5), but still writes zeros to the
 destination and reports that write as good. A copy to a hole is reported as failed (error 7). The check holds the DMA to both.
@@ -281,7 +281,7 @@ So a window cannot move away from its map unnoticed. Two things are not noticed,
 
 ## A second crossbar level
 
-`python mmap/scale/run.py` (about 25 s). `mmap/scale/cluster.sv` is two RAMs behind a second unmodified `axi_crossbar`, with the pins of one RAM. It brings its
+`python mmap/scale/run.py two_levels twice missed` (about 25 s). `mmap/scale/cluster.sv` is two RAMs behind a second unmodified `axi_crossbar`, with the pins of one RAM. It brings its
 own maps: one `mmap_axi_crossbar` and one map for its RAMs. Copies of the system get it in place of a RAM:
 
 | Design | Map statements in the system | Computed against simulated |
@@ -299,5 +299,34 @@ the second level's map.
 | The second crossbar's map deleted | extraction names the way into the cluster, and the RAMs behind it |
 | A cluster whose own windows lie outside the window of its port | nothing: each map is right. The computed map shows that no initiator reaches it |
 
-Limits: single accesses, one at a time. The cluster has one way in, so its crossbar cannot tell the CPU from the DMA. No address is translated:
-both crossbars see the address the initiator sent.
+Limits: single accesses, one at a time. The cluster has one way in, so its crossbar cannot tell the CPU from the DMA. Here both
+crossbars see the address the initiator sent; the next section changes that.
+
+## A bridge that translates addresses
+
+`python mmap/scale/run.py translated reused bad_bridge` (about 20 s). `mmap/scale/axi_translate.sv` is a small bridge of ours: an access in region i of
+its parameter `MAP` goes on with `ADD[i]` added to its address. It is put between a port of the first crossbar and a cluster.
+
+| Design | Map statements in the system | Computed against simulated |
+|---|---|---|
+| a cluster at address 0 behind a bridge with two regions, its halves exchanged | the same 9, word for word | 528 single accesses, all agree |
+| the same cluster twice, both with their windows at 0x4_0000, each behind its own bridge | none new; those of the RAMs are gone | 616 single accesses, all agree |
+
+No system map is written. Stated by hand: each bridge's regions and distances, once, as its parameters. Its logic and its map both take them from there.
+In the second design the clusters are not told where the system has them, which without bridges leaves one unreachable (`missed`).
+
+Unlike the second crossbar level, this needed new words in the library and the tools:
+
+- `mmap_route` has `ADD`, one 64 bit distance per region, by default 0. `region_t` is as it was, so no existing map changes.
+- `mmap_axi_through` takes a map and `ADD`. A region moved out of the address space, or not by a multiple of 4 KB, stops elaboration.
+- In the local maps a region has `to`, the address its base has behind the port. `reach.py` goes on from there. A route that moves addresses is not
+  taken for a register slice, so no map counts for both of its sides.
+- A decode error behind a bridge is reported with the translated address, as the map there sees it, not the one the initiator sent.
+
+| Fault (`bad_bridge`) | Found by |
+|---|---|
+| The bridge's logic drops address bits instead of adding, so one half shows the other's RAM | extraction is silent; in simulation each access it moves wrongly sets off the bridge's map (`a_same`), no other |
+| The bridge's map deleted | extraction names both sides of the bridge |
+
+Limits: single accesses, one at a time. Translation is a fixed distance per region: one that software programs has no form. The logic and the map share
+their parameters, so a wrong number there is not a disagreement: only the computed map shows it. An access outside the bridge's regions was not tried.

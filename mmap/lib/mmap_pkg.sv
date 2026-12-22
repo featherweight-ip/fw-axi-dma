@@ -4,7 +4,7 @@ package mmap_pkg;
     OFF,        // an unused entry: covers nothing
     MEM,        // storage: a read returns what was written
     REGS,       // registers: an access may have side effects
-    ROUTE,      // goes on through `port`, address unchanged
+    ROUTE,      // goes on through `port`, at the same address if the route does not say otherwise
     ANY         // for an initiator: software decides which addresses in here it uses
   } kind_e;
 

@@ -109,8 +109,12 @@ module mmap_axi_crossbar import mmap_pkg::*; #(
   end
 endmodule
 
-// The map of a component that hands on every access unchanged, such as a register slice: all addresses go in at s_axi and out at m_axi.
-module mmap_axi_through import mmap_pkg::*; #(parameter int ADDR_WIDTH = 32)
+// The map of a component with one way in, s_axi, and one way out, m_axi. As it stands: every access is handed on unchanged, as by a register
+// slice. For a bridge that translates: only what is in MAP comes in, and region i leaves with ADD[i] added to its addresses.
+module mmap_axi_through import mmap_pkg::*; #(
+    parameter int ADDR_WIDTH = 32, N = 1,
+    parameter region_t [N-1:0] MAP = {N{region_t'{ROUTE, 64'h0, 7'(ADDR_WIDTH), 8'd0}}},
+    parameter bit [N-1:0][63:0] ADD = '0)
   (input logic clk, rst,
    input logic s_axi_awvalid, s_axi_awready, s_axi_arvalid, s_axi_arready, m_axi_awvalid, m_axi_awready, m_axi_arvalid, m_axi_arready,
    input logic [ADDR_WIDTH-1:0] s_axi_awaddr, s_axi_araddr, m_axi_awaddr, m_axi_araddr,
@@ -119,7 +123,12 @@ module mmap_axi_through import mmap_pkg::*; #(parameter int ADDR_WIDTH = 32)
    input logic [1:0] s_axi_awburst, s_axi_arburst, m_axi_awburst, m_axi_arburst,
    input logic s_axi_bvalid, s_axi_bready, s_axi_rvalid, s_axi_rready, s_axi_rlast);
 
-  localparam region_t [0:0] MAP = '{'{ROUTE, 64'h0, 7'(ADDR_WIDTH), 8'd0}};
+  for (genvar i = 0; i < N; i++) begin : g
+    localparam bit [63:0] FIRST = MAP[i].base + ADD[i], LAST = FIRST + ((64'd1 << MAP[i].size) - 64'd1);
+    if (MAP[i].kind != OFF && ((FIRST >> ADDR_WIDTH) != 0 || (LAST >> ADDR_WIDTH) != 0)) $error("mmap: region %0d is moved out of the address space", i);
+    if (ADD[i][11:0] != 0) $error("mmap: region %0d is not moved by a multiple of 4 KB, so bursts could cross such a boundary", i);
+  end
+
   access_t s_wr, s_rd, m_wr, m_rd;
   mmap_axi_view #(ADDR_WIDTH) s_view (.clk, .rst, .wr(s_wr), .rd(s_rd),
     .awvalid(s_axi_awvalid), .awready(s_axi_awready), .awaddr(s_axi_awaddr), .awlen(s_axi_awlen), .awsize(s_axi_awsize), .awburst(s_axi_awburst),
@@ -127,6 +136,6 @@ module mmap_axi_through import mmap_pkg::*; #(parameter int ADDR_WIDTH = 32)
   mmap_axi_view #(ADDR_WIDTH) m_view (.clk, .rst, .wr(m_wr), .rd(m_rd),
     .awvalid(m_axi_awvalid), .awready(m_axi_awready), .awaddr(m_axi_awaddr), .awlen(m_axi_awlen), .awsize(m_axi_awsize), .awburst(m_axi_awburst),
     .arvalid(m_axi_arvalid), .arready(m_axi_arready), .araddr(m_axi_araddr), .arlen(m_axi_arlen), .arsize(m_axi_arsize), .arburst(m_axi_arburst));
-  mmap_route #(1, MAP) wr (.clk, .rst, .in(s_wr), .out(m_wr), .answer(s_axi_bvalid && s_axi_bready));
-  mmap_route #(1, MAP) rd (.clk, .rst, .in(s_rd), .out(m_rd), .answer(s_axi_rvalid && s_axi_rready && s_axi_rlast));
+  mmap_route #(.N(N), .MAP(MAP), .ADD(ADD)) wr (.clk, .rst, .in(s_wr), .out(m_wr), .answer(s_axi_bvalid && s_axi_bready));
+  mmap_route #(.N(N), .MAP(MAP), .ADD(ADD)) rd (.clk, .rst, .in(s_rd), .out(m_rd), .answer(s_axi_rvalid && s_axi_rready && s_axi_rlast));
 endmodule
