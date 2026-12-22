@@ -135,22 +135,20 @@ INITIATORS = ["system.cpu.m_axi", "system.dma.m_axi"]
 MESSAGE = r"%(Error|Warning).*?mmap probe\.dut\.(\S+)\.(a_\w+): (.*)"
 
 
-def probe(name, params=(), files=SYSTEM, below="", told="", truth=None):
+def probe(name, params=(), files=SYSTEM, below="", told="", truth=None, base=SYSTEM):
     """told: the one error extraction must give; what the map says is then computed all the same. truth: the parameters with which the original
-    system does what this one really does, if not `params`. below: where the crossbar and the RAMs are, if not in the top itself; names are given as if they were.
+    system does what this one really does, if not `params`. base: the files of the
+    "original", if it is another system. below: where the crossbar and the RAMs are, if not in the top itself; names are given as if they were.
     The computed map, and from simulation [(initiator, direction, address, (target, address inside), what the maps said meanwhile)]."""
     ir = extract([*DMAS["original"][0], *files], "system", params=params)
     if told:
         need(ir.errors == [told], f"{name}: extraction says {ir.errors}")
         ir.errors.clear()
     system = reaches(ir)
-    bench = HERE / "probe.sv"
     if below:
         higher = lambda s: s and s.replace(f"system.{below}", "system.")        # noqa: E731
         system = {k: [replace(p, target=higher(p.target), by=higher(p.by)) for p in v] for k, v in system.items()}
-        text, bench = re.sub(r"dut\.(ram|m_axi)", rf"dut.{below}\1", bench.read_text()), OUT / f"{name}.probe.sv"
-        bench.write_text(text)
-    right = system if files is SYSTEM else reaches(extract([*DMAS["original"][0], *SYSTEM], "system", params=params if truth is None else truth))
+    right = system if files is base else reaches(extract([*DMAS["original"][0], *base], "system", params=params if truth is None else truth))
     (OUT / f"{name}.reach").write_text(dump(system) + "\n")
     need(set(system) == {(i, d) for i in INITIATORS for d in ("wr", "rd")}, f"initiators: {list(system)}")
     # The DMA copies: its other end is a word it can reach, by the map without planted faults. Were that one wrong, the probe would fail.
@@ -158,38 +156,42 @@ def probe(name, params=(), files=SYSTEM, below="", told="", truth=None):
     probes = [(i, d, a) for i in range(2) for d in ("wr", "rd") for a in sorted({*addresses(system), *addresses(right)})]
     need(not {a for _, _, a in probes} & set(other.values()), "a probe hits the other end of the copy")
     (OUT / f"{name}.probes").write_text("".join(f"{i} {int(d == 'wr')} {a:x} {other['rd' if d == 'wr' else 'wr']:x}\n" for i, d, a in probes))
-    log = simulate(OUT / name, "probe", [*DMAS["original"][0], *files, str(bench)], *(f"-G{p}" for p in params),
+    log = simulate(OUT / name, "probe", [*DMAS["original"][0], *files, str(HERE / "probe.sv")], *(f"-G{p}" for p in params),
                    run=[f"+probes={OUT / name}.probes"])
-    ram, at = look(right[INITIATORS[1], "rd"], other["rd"])
-    source = 0xa5000000 | int(ram[len("system.ram[")]) << 16 | at        # what the DMA should find there, see `place` in probe.sv
     results = []
+    rams = {}                   # number -> (its port, accesses that arrived, [(address, new word)]), printed before that line too
     said = []                   # printed before the line of the probe it is about
     for line in log.splitlines():
         if "mmap " in line:
             m = re.search(MESSAGE, line)
             need(m, f"a message from elsewhere: {line}")
             said.append((m[1], f"system.{m[2].removeprefix(below)}", m[3], m[4]))
+        if m := re.fullmatch(r"RAM (\d+) probe\.dut\.(\S+)\.spy seen (\d+) changed(.*)", line):
+            rams[int(m[1])] = f"system.{m[2].removeprefix(below)}.s_axi", int(m[3]), [tuple(int(x, 16) for x in w.split("=")) for w in m[4].split()]
         if not line.startswith("PROBE"):
             continue
-        f = re.fullmatch(r"PROBE (\d) (\d) (\w+) answers (\d+) resp (\d) data (\w+) seen (\d+) (\d+) status (\S+) (\S+) changed(.*)", line)
-        who, d, resp, seen = int(f[1]), "wr" if f[2] == "1" else "rd", int(f[5]), [int(f[7]), int(f[8])]
+        f = re.fullmatch(r"PROBE (\d) (\d) (\w+) answers (\d+) resp (\d) data (\w+) status (\S+) (\S+)", line)
+        who, d, a, resp, data = int(f[1]), "wr" if f[2] == "1" else "rd", int(f[3], 16), int(f[5]), int(f[6], 16)
+        changed = [(ram, at, now) for ram, _, words in rams.values() for at, now in words]
         need(f[4] == "1", f"not one answer: {line}")
-        value = 0xc0de0000 if who == 0 else source
-        if d == "wr":
-            hits = [(int(r), int(a, 16)) for r, a, v in re.findall(r"(\d):(\w+)=(\w+)", f[11]) if int(v, 16) == value]
-            need(len(hits) == len(f[11].split()), f"a wrong word was written: {line}")
+        if d == "wr":           # the DMA writes what it found at the other end, see `place` in probe.sv
+            ram, at = look(right[INITIATORS[1], "rd"], other["rd"])
+            value = 0xc0de0000 if who == 0 else 0xa5000000 | next(n for n, r in rams.items() if r[0] == ram) << 16 | at
+            hits = [(ram, at) for ram, at, now in changed if now == value]
+            need(len(hits) == len(changed), f"a wrong word was written: {line} {changed}")
         else:
-            hits = [(int(f[6][3]), int(f[6][4:], 16))] if f[6].startswith("a50") else []
+            hits = [(rams[data >> 16 & 0xff][0], data & 0xffff)] if data >> 24 == 0xa5 else []
         if who == 1:            # 5 and 7: the DMA's codes for a refused read and a refused write
-            need([f[9], f[10]] == ["0" if resp == 0 or d == "wr" else "5", "0" if resp == 0 or d == "rd" else "7"], f"the DMA reports something else: {line}")
+            need([f[7], f[8]] == ["0" if resp == 0 or d == "wr" else "5", "0" if resp == 0 or d == "rd" else "7"], f"the DMA reports something else: {line}")
             if d == "rd" and resp == 3:     # as it is, not as one would like it: zeros are written, and that half reports success
-                need(re.fullmatch(r" \d:\w+=00000000", f[11]), f"after a refused read: {line}")
+                need([now for *_, now in changed] == [0], f"after a refused read: {line} {changed}")
+        arrived = [r[0] for r in rams.values() for _ in range(r[1])]
         if resp == 3:
-            need(not hits and seen == [0, 0], f"refused, but something arrived: {line}")
-            results.append((INITIATORS[who], d, int(f[3], 16), (None, None), said))
+            need(not hits and not arrived, f"refused, but something arrived: {line} {arrived}")
+            results.append((INITIATORS[who], d, a, (None, None), said))
         else:
-            need(resp == 0 and len(hits) == 1 and seen == [int(hits[0][0] == m) for m in range(2)], f"no clear result: {line}")
-            results.append((INITIATORS[who], d, int(f[3], 16), (f"system.ram[{hits[0][0]}].mem.s_axi", hits[0][1]), said))
+            need(resp == 0 and len(hits) == 1 and arrived == [hits[0][0]], f"no clear result: {line} {hits} {arrived}")
+            results.append((INITIATORS[who], d, a, hits[0], said))
         said = []
     need([(i, d, a) for i, d, a, *_ in results] == [(INITIATORS[i], d, a) for i, d, a in probes], "probes are missing")
     return system, results
@@ -201,8 +203,9 @@ def wrong(system, results):
 
 def compare(name, params=(), **where):
     system, results = probe(name, params, **where)
-    for i, d, a, (target, _), said in results:      # a decode error is reported at the initiator's port, with its address, and nothing else is
-        want = [] if target else [("Warning", f"system.xbar_map.s_port[{INITIATORS.index(i)}].{d}", "a_hole", f"access at {a:016x}")]
+    for i, d, a, (target, _), said in results:      # a decode error is reported by the map that the computed one names, with its address, and nothing else is
+        by = next(p.by for p in system[i, d] if p.lo <= a <= p.hi)
+        want = [] if target else [("Warning", by, "a_hole", f"access at {a:016x}")]
         need(len(said) == len(want) and all(s[:3] == w[:3] and s[3].startswith(w[3]) for s, w in zip(said, want)), f"{i} {d} {a:#x}: {said}")
     bad = wrong(system, results)
     need(not bad, f"{len(bad)} accesses end elsewhere than computed, first: {bad[0][0]} {bad[0][1]} {bad[0][2]:#x}" if bad else "")

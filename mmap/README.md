@@ -144,7 +144,7 @@ map ends in "not meant to be used". A target that gets fewer address bits than i
 Loops, incomplete local maps, and links where two maps claim to say what is behind them are errors.
 
 `python mmap/system/run.py reach packed` compares this with where single accesses really end up, for both initiators, reads and writes.
-`mmap/system/probe.sv` does not know the maps: every word of both RAMs holds its own place, so a read tells where it came from, and a write is
+`mmap/system/probe.sv` does not know the maps: every word of every RAM holds its own place, so a read tells where it came from, and a write is
 found by searching both RAMs for changed words. Tried: both sides of every computed edge; and, not taken from the map, both sides of every power
 of two from 4 KB up, 32 random addresses, and each window's first address with each higher bit changed. All 448 accesses per
 configuration end where computed, or are refused with a decode error and touch no RAM. `packed` has several windows per RAM, placed by the
@@ -278,3 +278,26 @@ So a window cannot move away from its map unnoticed. Two things are not noticed,
   warning `a_hole`, when it runs. `dead_ends()` is a function to call; `extract.py` and `reach.py` do not fail because of it.
 - A promise names addresses, not the target expected there. If the two RAMs change places by the parameter, the computed map shows it, but the
   promises still hold and no one complains. Only a comparison of the computed map with an earlier one would tell.
+
+## A second crossbar level
+
+`python mmap/scale/run.py` (about 25 s). `mmap/scale/cluster.sv` is two RAMs behind a second unmodified `axi_crossbar`, with the pins of one RAM. It brings its
+own maps: one `mmap_axi_crossbar` and one map for its RAMs. Copies of the system get it in place of a RAM:
+
+| Design | Map statements in the system | Computed against simulated |
+|---|---|---|
+| the cluster instead of RAM 1 | the same 9, word for word | 528 single accesses, all agree |
+| a cluster behind each port, four RAMs | none new; those of the RAMs are gone | 612 single accesses, all agree |
+
+No system map is written, and neither `extract.py` nor `reach.py` was changed for it. The search passes through both crossbars, so what the second one offers
+outside the window of the first is not reached: the cluster's RAM 0 has a second window for that. A decode error at the second level is reported by
+the second level's map.
+
+| Fault (`missed`) | Found by |
+|---|---|
+| The second crossbar's window moved, its map left as it was | extraction names map and crossbar; in simulation each access that ends elsewhere sets off the cluster's map, no other |
+| The second crossbar's map deleted | extraction names the way into the cluster, and the RAMs behind it |
+| A cluster whose own windows lie outside the window of its port | nothing: each map is right. The computed map shows that no initiator reaches it |
+
+Limits: single accesses, one at a time. The cluster has one way in, so its crossbar cannot tell the CPU from the DMA. No address is translated:
+both crossbars see the address the initiator sent.

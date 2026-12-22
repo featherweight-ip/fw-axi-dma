@@ -1,5 +1,6 @@
-// One access at a time, from a list of addresses, and where it really ended up. Every word of both RAMs holds its own place, so a read
-// tells where the data came from; a write is found by looking for the words that changed. Knows nothing of the maps or the windows.
+// One access at a time, from a list of addresses, and where it really ended up. Every word of every RAM holds its own place, so a read
+// tells where the data came from; a write is found by looking for the words that changed. Knows nothing of the maps or the windows, nor
+// which RAMs there are: a `ram_spy` is bound into each and says where it is.
 //   +probes=FILE, lines: initiator (0 CPU, 1 DMA), 1 for write, address, address of the other end of the DMA's copy
 module probe #(
     parameter int M_REGIONS = 1,
@@ -15,12 +16,11 @@ module probe #(
   logic [3:0] m_axis_read_desc_status_error, m_axis_write_desc_status_error;
   system #(.M_REGIONS(M_REGIONS), .M_BASE_ADDR(M_BASE_ADDR), .M_ADDR_WIDTH(M_ADDR_WIDTH)) dut (.*);
 
-  function automatic logic [31:0] place(int ram, int i);
-    return 32'hA500_0000 | 32'(ram << 16) | 32'(i << 2);
-  endfunction
+  int rams = 0;                                     // each spy takes a number
+  event fill, report;
 
-  // What the initiator is told, and how many accesses each RAM sees, in the direction of the probe.
-  int who, wr, answers, seen [2];
+  // What the initiator is told.
+  int who, wr, answers;
   logic [1:0] resp;
   logic [31:0] data;
   always @(posedge clk) if (!rst) begin
@@ -29,8 +29,6 @@ module probe #(
       resp = wr != 0 ? dut.s_axi_bresp[who*2 +: 2] : dut.s_axi_rresp[who*2 +: 2];
       data = dut.s_axi_rdata[who*32 +: 32];
     end
-    for (int m = 0; m < 2; m++)
-      seen[m] += int'(wr != 0 ? dut.m_axi_awvalid[m] && dut.m_axi_awready[m] : dut.m_axi_arvalid[m] && dut.m_axi_arready[m]);
   end
 
   // The DMA's own report of each half of the copy: its error code, or -1 if it says nothing in 300 cycles.
@@ -50,10 +48,6 @@ module probe #(
     s_axis_write_desc_valid <= 0;
   endtask
 
-  task automatic changed(int ram, int i, logic [31:0] now);
-    if (now != place(ram, i)) $write(" %0d:%h=%h", ram, 16'(i << 2), now);
-  endtask
-
   string name;
   int file;
   logic [31:0] addr, other;
@@ -64,12 +58,8 @@ module probe #(
     while ($fscanf(file, "%d %d %h %h", who, wr, addr, other) == 4) begin
       rst <= 1;                                     // the crossbar does not recover from an access to a hole
       repeat (4) @(posedge clk);
-      for (int i = 0; i < 16384; i++) begin
-        dut.ram[0].mem.mem[i] = place(0, i);
-        dut.ram[1].mem.mem[i] = place(1, i);
-      end
+      -> fill;
       answers = 0;
-      seen = '{0, 0};
       rst <= 0;
       repeat (4) @(posedge clk);
       dut.cpu.wbuf[0] = 32'hC0DE_0000;
@@ -77,16 +67,35 @@ module probe #(
       else if (wr != 0) dut.cpu.write(addr, 1, ignore);
       else dut.cpu.read(addr, 1, ignore);
       repeat (4) @(posedge clk);
-      $write("PROBE %0d %0d %h answers %0d resp %0d data %h seen %0d %0d status %0d %0d changed", who, wr, addr, answers, resp, data,
-             seen[0], seen[1], status[0], status[1]);
-      for (int i = 0; i < 16384; i++) begin
-        changed(0, i, dut.ram[0].mem.mem[i]);
-        changed(1, i, dut.ram[1].mem.mem[i]);
-      end
-      $write("\n");
+      -> report;                                    // one line from each RAM, then this one
+      #1 $display("PROBE %0d %0d %h answers %0d resp %0d data %h status %0d %0d", who, wr, addr, answers, resp, data, status[0], status[1]);
     end
     $display("DONE");
     $finish;
   end
   initial begin #20ms; $display("TIMEOUT"); $finish; end
 endmodule
+
+// In each axi_ram: fills it, counts the accesses that arrive, in the direction of the probe, and tells which words changed.
+module ram_spy (input logic clk, rst, wr, rd);
+  int id, seen;
+  initial begin
+    id = probe.rams;
+    probe.rams++;
+  end
+  function automatic logic [31:0] place(int i);
+    return 32'hA500_0000 | 32'(id << 16) | 32'(i << 2);
+  endfunction
+  always @(probe.fill) begin
+    for (int i = 0; i < 16384; i++) axi_ram.mem[i] = place(i);
+    seen = 0;
+  end
+  always @(posedge clk) if (!rst) seen += int'(probe.wr != 0 ? wr : rd);
+  always @(probe.report) begin
+    $write("RAM %0d %m seen %0d changed", id, seen);
+    for (int i = 0; i < 16384; i++)
+      if (axi_ram.mem[i] != place(i)) $write(" %h=%h", 16'(i << 2), axi_ram.mem[i]);
+    $write("\n");
+  end
+endmodule
+bind axi_ram ram_spy spy (.clk, .rst, .wr(s_axi_awvalid && s_axi_awready), .rd(s_axi_arvalid && s_axi_arready));
