@@ -44,7 +44,7 @@ ports, the unmodified `axi_crossbar` and two RAMs; `mmap/example/decode.sv` show
 
 An initiator whose addresses software decides (a DMA) gets a map with one region of kind `ANY`, not `mmap_none`.
 
-`python mmap/example/run.py` (about 20 s) checks it. By simulation: the decoder at 65536 addresses; the crossbar's map with given and
+`python mmap/example/run.py` (about 20 s when it must build) checks it. By simulation: the decoder at 65536 addresses; the crossbar's map with given and
 with default windows; nine wrong maps, each caught by the assertion meant for it. By synthesis: the passive modules add no cells
 (same count of every cell type with and without them, after flattening, before mapping to gates).
 
@@ -58,3 +58,42 @@ Limits:
 A fact about the crossbar, found here: after a decode error with nothing else in flight, that port and direction accept no further
 mapped access. `axi_crossbar_addr` counts the error as a finished transaction but not as a started one, so `trans_count_reg` goes below
 zero and `trans_limit` holds. The testbench resets after each error; `run.py` checks that the hang is still there.
+
+## Reading the maps
+
+`python mmap/extract.py --top TOP [-D NAME=VALUE] [-G NAME=VALUE] FILE ...` prints the local maps of a design and exits with 1 if they are not
+complete; `extract()` returns the same as data (`LocalMaps`: links, maps, errors). It reads the elaborated design (pyslang), not a netlist.
+One link of the example:
+
+```
+link wr example.s_axi_awvalid[0]
+  initiator example.s_axi[0] (outside, 32 address bits)
+  target    example.xbar.s_axi[0] (axi_crossbar, 32 address bits)
+  route example.maps.xbar_map.s_port[0].wr (32 address bits), through example.xbar
+    ROUTE 0x00010000..0x0001ffff -> port 0: example.m_axi_awvalid[0]
+    ROUTE 0x00040000..0x0004ffff -> port 1: example.m_axi_awvalid[1]
+```
+
+- A link is one address channel, named by the net of its valid signal, which is followed up through ports, slices and concatenations.
+  Whoever has a pin on that net is on the link; a map belongs to it if its view watches that net.
+- Components are found by their pins (`<prefix>awaddr` with `<prefix>awvalid`, or `ar`), map modules by their name.
+- Pins of the top are open ends: "outside" is the initiator behind input pins and the target behind output pins.
+
+Errors, each with the instance and pins it is about:
+
+- a link with no map and no `mmap_none`. A map of only `ANY` regions speaks for the initiator, so a target on the link still needs its own;
+- `mmap_none` and a map on the same link;
+- a view whose other pins are not those of the component, that sees fewer address bits than the target, or that watches the result of logic;
+- a map without a view, a view on a net no component uses, a route that no component could do, a valid pin left open.
+
+`local_maps` in `mmap/example/run.py` compares every link and region with the windows the simulation is held to, in both configurations.
+`incomplete_maps` makes eleven wrong designs and two right ones, and allows only the expected errors.
+
+Limits:
+
+- An instance with AXI pins and no map module inside is taken as a closed box, as vendor RTL must be. So an unmapped link hidden inside such a
+  module is not reported.
+- A link carries the map, not each component on it. When target and initiator should both have one, only the target's is demanded.
+- A net passed on by an `assign` or through a SystemVerilog interface is not followed: it counts as another link, or is not seen.
+- A decoder (`mmap_decode`) is listed with the net it decodes, not tied to the interface the address came from.
+- Whether the map is true is not checked here; the assertions do that, in simulation.

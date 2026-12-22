@@ -1,0 +1,381 @@
+"""The local memory maps of an elaborated design, as data.
+
+python mmap/extract.py --top TOP [-D NAME[=VALUE] ...] [-G NAME=VALUE ...] FILE ...      exit 1 if the maps are not complete
+
+Reads the design with pyslang, no netlist. Map modules are recognised by name (mmap/lib); components by their pins: an instance with
+`<prefix>awaddr` and `<prefix>awvalid`, or the same with `ar`, has an AXI interface. A link is one address channel: the net of its
+valid signal, followed up through the ports. A map belongs to the link its view watches, a component to the links its pins are on.
+Nothing here is global: what an initiator reaches through several maps is not computed here."""
+import argparse
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pyslang
+from pyslang import ast
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from regions import regions  # noqa: E402
+
+SK, EK = ast.SymbolKind, ast.ExpressionKind
+FORMS = {"mmap_watch": "watch", "mmap_none": "none", "mmap_route": "route", "mmap_decode": "decode"}
+LIBRARY = {*FORMS, "mmap_axi_view", "mmap_axi_crossbar", "mmap_rules"}
+
+
+# ---- the IR
+
+@dataclass(frozen=True)
+class Region:
+    kind: str           # MEM, REGS, ROUTE, ANY (see mmap_pkg)
+    base: int
+    size: int           # 2**size bytes
+    port: int
+
+    def __str__(self):
+        to = f" -> port {self.port}" if self.kind == "ROUTE" else ""
+        return f"{self.kind:5} {self.base:#010x}..{self.base + (1 << self.size) - 1:#010x}{to}"
+
+
+@dataclass(frozen=True)
+class End:
+    """A component's interface on a link. The pins of the top stand for what is outside: input pins are an initiator."""
+    inst: str
+    module: str
+    pins: str           # "s_axi", or "s_axi[1]" where one set of pins carries several interfaces
+    role: str           # initiator or target
+    bits: int           # address bits of the component; the link may have more
+    outside: bool = False
+
+    def __str__(self):
+        return f"{self.role:9} {self.inst}.{self.pins} ({'outside' if self.outside else self.module}, {self.bits} address bits)"
+
+
+@dataclass
+class LocalMap:
+    inst: str
+    form: str                                       # watch, none, route, decode
+    regions: list[Region]                           # base and size are in the address as the map sees it: `bits` wide
+    bits: int
+    link: str | None = None                         # the link it describes; None for a decoder, which sees only an address
+    outs: list[str] = field(default_factory=list)   # route: the link behind each port
+    through: str | None = None                      # route: the component that does the routing
+    addr: str | None = None                         # decode: the net it decodes
+
+
+@dataclass
+class Link:
+    net: str            # the net of the valid signal
+    dir: str            # wr or rd
+    ends: list[End] = field(default_factory=list)
+    maps: list[str] = field(default_factory=list)
+    tied_off: bool = False
+
+
+@dataclass
+class LocalMaps:
+    links: dict[str, Link] = field(default_factory=dict)
+    maps: dict[str, LocalMap] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+
+    def dump(self):
+        out = []
+        for l in self.links.values():
+            out.append(f"link {l.dir} {l.net}" + ("  (valid is tied to 0)" if l.tied_off else ""))
+            out += [f"  {e}" for e in l.ends]
+            for m in map(self.maps.get, l.maps):
+                out.append(f"  {m.form} {m.inst} ({m.bits} address bits)" + (f", through {m.through}" if m.through else ""))
+                out += [f"    {r}" + (f": {m.outs[r.port]}" if m.form == "route" and r.port < len(m.outs) else "") for r in m.regions]
+        for m in self.maps.values():
+            if m.form == "decode":
+                out += [f"decode {m.inst}, address {m.addr}", *(f"    {r}, port {r.port}" for r in m.regions)]
+        return "\n".join([*out, *(f"error: {e}" for e in self.errors)])
+
+
+# ---- from the elaborated design
+
+def width(t):
+    return t.bitstreamWidth
+
+
+def show(bits):
+    """Bits as text: `net[7:0]`."""
+    b = [x for x in bits if isinstance(x, tuple)]
+    if len(b) != len(bits) or not b or len({p for p, _ in b}) > 1:
+        return "(not one net)"
+    return f"{b[0][0]}[{b[-1][1]}:{b[0][1]}]" if len(b) > 1 else f"{b[0][0]}[{b[0][1]}]"
+
+
+class Nets:
+    """What a pin is connected to, bit by bit, lowest first: (net, bit), 0, 1, or None if it is the result of logic."""
+
+    def __init__(self, top):
+        self.top = top
+        self.up = {}            # port inside an instance -> what the parent connects: an expression, then its bits
+
+    def add(self, inst):
+        for c in inst.portConnections:
+            if c.port.kind == SK.Port and c.port.internalSymbol is not None and c.expression is not None:
+                self.up[c.port.internalSymbol.hierarchicalPath] = c.expression
+
+    def symbol(self, sym):
+        """The bits of a net or port, each at the highest level it reaches."""
+        path = sym.hierarchicalPath
+        n = width(sym.type)
+        if path not in self.up:
+            return [(path, i) for i in range(n)]
+        if not isinstance(self.up[path], list):
+            b = self.expr(self.up[path])
+            self.up[path] = (b + [None] * n)[:n]
+        return self.up[path]
+
+    def const(self, e):
+        try:
+            v = e.eval(ast.EvalContext(self.top)).value
+            return int(v) if v is not None and not getattr(v, "hasUnknown", False) else None
+        except (TypeError, ValueError, AttributeError):
+            return None
+
+    def expr(self, e):
+        n = width(e.type)
+        if e.kind == EK.Assignment:                                     # an output port: the net is on the left
+            return self.expr(e.left)
+        if e.kind in (EK.NamedValue, EK.HierarchicalValue) and e.symbol.kind != SK.Parameter:
+            return self.symbol(e.symbol)
+        if e.kind == EK.Conversion and self.const(e) is None:
+            b = self.expr(e.operand)
+            pad = b[-1] if e.operand.type.isSigned else 0
+            return (b + [pad] * n)[:n]
+        if e.kind == EK.Concatenation:
+            return [b for o in reversed(list(e.operands)) for b in self.expr(o)]
+        if e.kind in (EK.ElementSelect, EK.RangeSelect):
+            r, b = e.value.type.canonicalType.fixedRange, self.expr(e.value)
+            w = len(b) // r.width                                       # bits per element
+            if e.kind == EK.ElementSelect:
+                idx = [self.const(e.selector)]
+            else:
+                a, z = self.const(e.left), self.const(e.right)
+                kind = e.selectionKind.name
+                idx = [a, z] if kind == "Simple" or None in (a, z) else [a, a + z - 1 if kind == "IndexedUp" else a - z + 1]
+            if None in idx:
+                return [None] * n                                       # selected by a signal
+            low = min(i - r.right if r.left >= r.right else r.right - i for i in idx) * w
+            return [b[i] if 0 <= i < len(b) else None for i in range(low, low + n)]
+        if e.kind == EK.MemberAccess and e.value.type.isIntegral:
+            return self.expr(e.value)[e.member.bitOffset:][:n]
+        v = self.const(e)
+        return [None] * n if v is None else [v >> i & 1 for i in range(n)]
+
+
+def instances(scope):
+    """The instances directly in a scope, those in generate blocks included."""
+    for m in scope:
+        if m.kind == SK.Instance:
+            if m.isModule:
+                yield m
+        elif m.kind in (SK.GenerateBlockArray, SK.InstanceArray) or (m.kind == SK.GenerateBlock and not m.isUninstantiated):
+            yield from instances(m)
+
+
+class Extractor:
+    def __init__(self, top):
+        self.nets, self.ir = Nets(top), LocalMaps()
+        self.watched = {}       # bits of an access -> (link, address bits), from the views
+        self.view_out = {}      # view -> {wr, rd: link}
+        self.pins_of = {}       # link -> [(end or view, {signal: bits})], to compare what a view sees with what a component has
+        self.boxes, self.found = set(), []
+        self.walk(top, True)
+        kinds = {"views": [], "maps": [], "parts": []}
+        for inst, is_top in self.found:
+            name = inst.definition.name
+            kinds["views" if name == "mmap_axi_view" else "maps" if name in FORMS else "parts"].append((inst, is_top))
+        for inst, is_top in kinds["parts"]:
+            if inst.definition.name not in LIBRARY:
+                self.component(inst, is_top)
+        self.inner_ends()
+        for inst, _ in kinds["views"]:
+            self.view(inst)
+        for inst, _ in kinds["maps"]:
+            self.map(inst)
+        self.complete()
+
+    def error(self, text):
+        self.ir.errors.append(text)
+
+    def walk(self, inst, is_top=False):
+        """Collects the instances to look at. A component with AXI pins and no map module inside is a closed box."""
+        self.nets.add(inst)
+        path = inst.hierarchicalPath
+        if inst.definition.name == "mmap_axi_crossbar":
+            self.boxes.add(path)
+        at = len(self.found)
+        self.found.append((inst, is_top))
+        for m in instances(inst.body):
+            self.walk(m)
+        if not is_top and self.interfaces(inst) and not any(i.definition.name in LIBRARY for i, _ in self.found[at:]):
+            del self.found[at + 1:]
+
+    @staticmethod
+    def ports(inst):
+        return {p.name: p for p in inst.body.portList if p.kind == SK.Port and p.internalSymbol is not None}
+
+    def interfaces(self, inst):
+        """[(prefix, aw or ar)]"""
+        p = self.ports(inst)
+        found = [re.fullmatch(r"(|.*_)(aw|ar)addr", n) for n in p]
+        return [(m[1], m[2]) for m in found if m and f"{m[1]}{m[2]}valid" in p]
+
+    def signals(self, inst, prefix, ch, i=0, n=1):
+        """The address channel's signals, for interface i of n on these pins."""
+        out = {}
+        for s in ("valid", "ready", "addr", "len", "size", "burst"):
+            p = self.ports(inst).get(f"{prefix}{ch}{s}")
+            if p is not None:
+                b = self.nets.symbol(p.internalSymbol)
+                w = len(b) // n
+                out[s] = b[i * w:(i + 1) * w]
+        return out
+
+    def link(self, bit, ch):
+        net = show([bit])
+        self.pins_of.setdefault(net, [])
+        return self.ir.links.setdefault(net, Link(net, "wr" if ch == "aw" else "rd"))
+
+    def component(self, inst, is_top):
+        path = inst.hierarchicalPath
+        for prefix, ch in self.interfaces(inst):
+            valid = self.ports(inst)[f"{prefix}{ch}valid"]
+            n = width(valid.type)
+            drives = (valid.direction == ast.ArgumentDirection.Out) != is_top
+            for i in range(n):
+                sig = self.signals(inst, prefix, ch, i, n)
+                pins = prefix.rstrip("_") + (f"[{i}]" if n > 1 else "")
+                end = End(path, inst.definition.name, pins, "initiator" if drives else "target", len(sig["addr"]), is_top)
+                bit = sig["valid"][0]
+                if bit == 0:                                            # derived: no access can occur
+                    self.ir.links[f"{path}.{pins} {ch}"] = Link(f"{path}.{pins} {ch}", "wr" if ch == "aw" else "rd", [end], [], True)
+                elif not isinstance(bit, tuple):
+                    self.error(f"{path}.{pins}: {ch}valid is not a plain net, so no map can be matched to it")
+                elif bit[0].startswith(path + ".") and not is_top:
+                    self.error(f"{path}.{pins}: {ch}valid is not connected")
+                else:
+                    link = self.link(bit, ch)
+                    link.ends.append(end)
+                    self.pins_of[link.net].append((end, sig))
+
+    def inner_ends(self):
+        """Of a component and the levels of hierarchy around it, keep the component."""
+        for link in self.ir.links.values():
+            link.ends = [e for e in link.ends if e.outside or not any(
+                o.inst.startswith(e.inst + ".") and o.role == e.role for o in link.ends)]
+
+    def view(self, inst):
+        path = inst.hierarchicalPath
+        self.view_out[path] = {}
+        for ch, out in (("aw", "wr"), ("ar", "rd")):
+            sig = self.signals(inst, "", ch)
+            bad = [s for s, b in sig.items() if None in b]
+            if bad:
+                self.error(f"{path}: {', '.join(ch + s for s in bad)}: not a plain net, so it is not what a component sees")
+            bit = sig["valid"][0]
+            if not isinstance(bit, tuple):
+                continue
+            net = show([bit])
+            if net not in self.ir.links:
+                self.error(f"{path}: no component has its {ch}valid ({net}) as an AXI address channel")
+            link = self.link(bit, ch)
+            self.view_out[path][out] = link.net
+            self.watched[tuple(self.nets.symbol(self.ports(inst)[out].internalSymbol))] = link.net, len(sig["addr"])
+            for end, theirs in self.pins_of[link.net]:
+                if end not in link.ends:
+                    continue
+                for s, b in sig.items():
+                    t = theirs.get(s, [])
+                    open_pin = any(isinstance(x, tuple) and x[0].startswith(end.inst + ".") for x in t) and not end.outside
+                    if s not in bad and not open_pin and any(x != y for x, y in zip(b, t)):
+                        self.error(f"{path}: its {ch}{s} is not the {ch}{s} of {end.inst}.{end.pins}, though {ch}valid is")
+                if end.role == "target" and end.bits > len(sig["addr"]):
+                    self.error(f"{path}: sees {len(sig['addr'])} of the {end.bits} address bits of {end.inst}.{end.pins}")
+
+    def map(self, inst):
+        path, form, ports = inst.hierarchicalPath, FORMS[inst.definition.name], self.ports(inst)
+        regs = [] if form == "none" else [Region(*r) for r in regions(ast, inst) if r[0] != "OFF"]
+        m = self.ir.maps[path] = LocalMap(path, form, sorted(regs, key=lambda r: r.base), 64)
+        if form == "decode":
+            m.addr = show([b for b in self.nets.symbol(ports["addr"].internalSymbol) if b != 0])
+            return
+        acc = tuple(self.nets.symbol(ports["in" if form == "route" else "acc"].internalSymbol))
+        if acc not in self.watched:
+            self.error(f"{path}: its access does not come straight from a view")
+            return
+        m.link, m.bits = self.watched[acc]
+        self.ir.links[m.link].maps.append(path)
+        if form == "route":
+            self.route(m, self.nets.symbol(ports["out"].internalSymbol), len(acc))
+
+    def route(self, m, out, w):
+        box = m.inst.rsplit(".", 2)[0]
+        for p in range(len(out) // w):
+            if box in self.boxes:       # the library's own: it picks from the view of port p the accesses of one initiator
+                net = self.view_out[f"{box}.m_port[{p}].view"].get(self.ir.links[m.link].dir)
+            else:
+                net = self.watched.get(tuple(out[p * w:(p + 1) * w]), (None,))[0]
+            if net is None:
+                self.error(f"{m.inst}: port {p} does not come straight from a view")
+            m.outs.append(net)
+        for r in m.regions:
+            if r.port >= len(m.outs):
+                self.error(f"{m.inst}: a region names port {r.port}, there are {len(m.outs)}")
+        on = lambda net, role: {e.inst for e in self.ir.links[net].ends if e.role == role and not e.outside}    # noqa: E731
+        both = on(m.link, "target").intersection(*(on(o, "initiator") for o in m.outs if o))
+        if len(both) == 1:
+            m.through = both.pop()
+        else:
+            self.error(f"{m.inst}: no single component is on its input and all its outputs")
+
+    def complete(self):
+        """Every link needs a map or mmap_none. A map with only ANY speaks for the initiator, so it does not do for a target."""
+        for link in self.ir.links.values():
+            maps = [self.ir.maps[m] for m in link.maps]
+            targets = [e for e in link.ends if e.role == "target"]
+            full = [m for m in maps if m.form == "none" or not targets or not m.regions or any(r.kind != "ANY" for r in m.regions)]
+            if link.ends and not link.tied_off and not full:
+                who = " and ".join(f"{e.inst}.{e.pins}" for e in targets or link.ends)
+                self.error(f"{who}: no map and no mmap_none for {'writes' if link.dir == 'wr' else 'reads'} ({link.net})")
+            if len(maps) > 1 and any(m.form == "none" for m in maps):
+                self.error(f"{link.net}: has mmap_none and also a map: {', '.join(link.maps)}")
+
+
+def extract(files, top, defines=(), params=(), edit=None):
+    """The local maps below module `top`. defines, params: "NAME" or "NAME=VALUE". edit: {file name: fn(text) -> text}, for mutants."""
+    o = ast.CompilationOptions()
+    o.topModules = {top}
+    o.paramOverrides = list(params)
+    o.defaultTimeScale = pyslang.TimeScale.fromString("1ns/1ps")       # some files give one, some not; it does not matter here
+    c = ast.Compilation(pyslang.Bag([o]))
+    head = "".join(f"`define {d.replace('=', ' ', 1)}\n" for d in defines)
+    for f in map(Path, files):
+        text = f.read_text()
+        if edit and f.name in edit:
+            text = edit[f.name](text)
+        c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(head + text, f.name))
+    errs = [d for d in c.getAllDiagnostics() if d.isError()]
+    if errs:
+        raise RuntimeError(f"slang: {', '.join(sorted({str(d.code) for d in errs}))}")
+    return Extractor(next(i for i in c.getRoot().topInstances if i.name == top)).ir
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--top", required=True)
+    p.add_argument("-D", action="append", default=[], metavar="NAME[=VALUE]")
+    p.add_argument("-G", action="append", default=[], metavar="NAME=VALUE")
+    p.add_argument("files", nargs="+")
+    a = p.parse_args()
+    ir = extract(a.files, a.top, a.D, a.G)
+    print(ir.dump())
+    return bool(ir.errors)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
