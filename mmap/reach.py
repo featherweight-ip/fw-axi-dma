@@ -13,7 +13,7 @@ class Piece:
     """A range of the initiator's addresses, lo..hi, that is treated alike."""
     lo: int
     hi: int
-    target: str | None          # the component reached ("inst.pins"); None: a hole
+    target: str | None          # the component reached ("inst.pins"), or the map if it is in the top itself; None: a hole
     at: int                     # the address lo has inside the target, or where it ended
     by: str                     # the map that has the last word: the target's, or the one with no region for it
     kind: str | None = None     # MEM or REGS
@@ -53,7 +53,7 @@ def walk(ir, net, lo, hi, at, path=()):
             if r.kind == "ROUTE":
                 yield from walk(ir, m.outs[r.port], first, last, at, path)      # a translating route would change `at` here
             else:
-                yield Piece(first, last, ends(ir.links[net], "target"), at, m.inst, r.kind, path)
+                yield Piece(first, last, ends(ir.links[net], "target") or m.inst, at, m.inst, r.kind, path)
             at, lo = at + last + 1 - first, last + 1
         if lo <= end:
             yield Piece(lo, end, None, at, m.inst, path=path)

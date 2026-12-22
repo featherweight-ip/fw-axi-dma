@@ -5,6 +5,7 @@ python mmap/extract.py --top TOP [-D NAME[=VALUE] ...] [-G NAME=VALUE ...] FILE 
 Reads the design with pyslang, no netlist. Map modules are recognised by name (mmap/lib); components by their pins: an instance with
 `<prefix>awaddr` and `<prefix>awvalid`, or the same with `ar`, has an AXI interface. A link is one address channel: the net of its
 valid signal, followed up through the ports. A map belongs to the link its view watches, a component to the links its pins are on.
+A decoder belongs to the link whose address it decodes, if it is inside the component that link leads to.
 Nothing here is global: what an initiator reaches through several maps is computed in reach.py."""
 import argparse
 import re
@@ -57,7 +58,7 @@ class LocalMap:
     form: str                                       # watch, none, route, decode
     regions: list[Region]                           # base and size are in the address as the map sees it: `bits` wide
     bits: int
-    link: str | None = None                         # the link it describes; None for a decoder, which sees only an address
+    link: str | None = None                         # the link it describes; None for a decoder of some other address
     outs: list[str] = field(default_factory=list)   # route: the link behind each port
     through: str | None = None                      # route: the component that does the routing
     addr: str | None = None                         # decode: the net it decodes
@@ -85,9 +86,10 @@ class LocalMaps:
             out += [f"  {e}" for e in l.ends]
             for m in map(self.maps.get, l.maps):
                 out.append(f"  {m.form} {m.inst} ({m.bits} address bits)" + (f", through {m.through}" if m.through else ""))
-                out += [f"    {r}" + (f": {m.outs[r.port]}" if m.form == "route" and r.port < len(m.outs) else "") for r in m.regions]
+                out += [f"    {r}" + (f": {m.outs[r.port]}" if m.form == "route" and r.port < len(m.outs) else
+                                      f", select {r.port}" if m.form == "decode" else "") for r in m.regions]
         for m in self.maps.values():
-            if m.form == "decode":
+            if m.form == "decode" and not m.link:
                 out += [f"decode {m.inst}, address {m.addr}", *(f"    {r}, port {r.port}" for r in m.regions)]
         return "\n".join([*out, *(f"error: {e}" for e in self.errors)])
 
@@ -302,7 +304,7 @@ class Extractor:
         regs = [] if form == "none" else [Region(*r) for r in regions(ast, inst) if r[0] != "OFF"]
         m = self.ir.maps[path] = LocalMap(path, form, sorted(regs, key=lambda r: r.base), 64)
         if form == "decode":
-            m.addr = show([b for b in self.nets.symbol(ports["addr"].internalSymbol) if b != 0])
+            self.decoder(m, self.nets.symbol(ports["addr"].internalSymbol))
             return
         acc = tuple(self.nets.symbol(ports["in" if form == "route" else "acc"].internalSymbol))
         if acc not in self.watched:
@@ -312,6 +314,24 @@ class Extractor:
         self.ir.links[m.link].maps.append(path)
         if form == "route":
             self.route(m, self.nets.symbol(ports["out"].internalSymbol), len(acc))
+
+    def decoder(self, m, addr):
+        """Ties it to a link if what it decodes is the address on the pins, lowest bit first, of a component it is inside of."""
+        while addr and addr[-1] == 0:
+            addr = addr[:-1]
+        m.addr = show(addr)
+        for net, seen in self.pins_of.items():
+            for end, sig in seen:
+                if addr and m.inst.startswith(end.inst + ".") and (end.role == "target" or end.outside and end.role == "initiator") \
+                        and sig["addr"][:len(addr)] == addr:
+                    if m.link not in (None, net):
+                        self.error(f"{m.inst}: decodes the address of two links, {m.link} and {net}")
+                        return
+                    m.link, m.bits = net, len(addr)
+        if m.link:
+            self.ir.links[m.link].maps.append(m.inst)
+            if any(r.kind == "ROUTE" for r in m.regions):
+                self.error(f"{m.inst}: a decoder does not say where a ROUTE region leads")
 
     def route(self, m, out, w):
         box = m.inst.rsplit(".", 2)[0]

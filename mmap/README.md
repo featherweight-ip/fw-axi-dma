@@ -97,7 +97,8 @@ Limits:
   module is not reported.
 - A map belongs to a link, not to one component on it: only its kind (`ANY` or not) says whether it speaks for the initiator or the target.
 - A net passed on by an `assign` or through a SystemVerilog interface is not followed: it counts as another link, or is not seen.
-- A decoder (`mmap_decode`) is listed with the net it decodes, not tied to the interface the address came from.
+- A decoder (`mmap_decode`) belongs to an interface only if it decodes the address on the pins directly, lowest bit first, inside the component
+  that has them (see "The registers"). Any other decoder is listed with the net it decodes.
 - Whether the map is true is not checked here; the assertions do that, in simulation.
 
 ## The system
@@ -151,6 +152,27 @@ are checked on maps made by hand (`search`), not on a design. `packed` and `reac
 
 Seen on the way: when software tells the DMA to copy from a hole, the DMA reports the read as failed (error 5), but still writes zeros to the
 destination and reports that write as good. A copy to a hole is reported as failed (error 7). The check holds the DMA to both.
+
+## The registers
+
+`mmap/regs/dma_regs.sv`: the registers that drive the DMA, behind an AXI-Lite port, with an interrupt. Here the map is active: `mmap_decode` turns
+the address into the number of a register, and nothing else in the block knows an address. Reads and writes have a map each, as `START`
+can only be written.
+
+The decoder sits before the first flop, on the port's own address pins, and what is stored is its result. So the design itself says whose map it
+is: `extract.py` finds that the decoder's input is the address of the port. Nothing has to be declared, and the map cannot be tied to the
+wrong port. The price is a rule for whoever writes such a block: decode first, then store. A decoder behind a flop, or on the other channel's
+address, is not taken for the port's map, and the port is reported as having none.
+
+`python mmap/regs/run.py` checks the block alone, with a stand-in for the DMA:
+
+- the map read from the design, the answers in simulation to a write and a read of all 1024 words, and a list written by hand agree;
+- `STATUS` moved in the map, and nowhere else: answers and extracted map both follow;
+- each register does what the header of the file says, and `irq` follows done and enable;
+- the front end takes the behaviour (`dma_regs_core`) as three guarded actions.
+
+Limits: the map has no names for registers, only the number the decoder gives. That the block uses the decoder's result correctly is
+only simulated. The front end takes no pins but clock and reset, so `irq` is made outside the core, from the core's state.
 
 ## Four faults, and who catches them
 
