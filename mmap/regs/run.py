@@ -4,7 +4,10 @@
   every word; and what each register does (tb_block.sv)
 - moved: one register is moved by editing the map and nothing else; decoder and extracted map follow together
 - untied: a decoder that is not fed from the port's address does not count as the port's map, and the port is named
-- lifts: the front end takes the block's behaviour, `dma_regs_core`, as guarded actions"""
+- lifts: the front end takes the block's behaviour, `dma_regs_core`, as guarded actions
+- system: the CPU starts the DMA through its registers and gets the interrupt (tb_system.sv), and no map complains except about a burst to the
+  registers; what each initiator reaches, computed from the design, ends in the registers for the CPU and never for the DMA
+- synthesis: yosys takes the block without a warning or a latch"""
 import re
 import sys
 from pathlib import Path
@@ -13,14 +16,16 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import harness  # noqa: E402
 from extract import extract  # noqa: E402
-from harness import LIB, REPO, need, simulate  # noqa: E402
-from reach import look, reach  # noqa: E402
+from harness import LIB, REPO, RTL, VENDOR, need, sh, simulate  # noqa: E402
+from reach import dump, look, reach  # noqa: E402
 
 OUT = REPO / "rundir/mmap/regs"
 BLOCK = [str(REPO / "model/rv_if.sv"), *LIB[:2], str(HERE / "dma_regs.sv")]
 # Written down a second time, so that the check does not compare the map with itself. START cannot be read.
 READS = {0x00, 0x04, 0x08, 0x10, 0x14}
 WRITES = READS | {0x0c}
+SYSTEM = [*LIB, *BLOCK[:1], *VENDOR, *(str(RTL / f"{m}.v") for m in """axi_axil_adapter axi_axil_adapter_rd axi_axil_adapter_wr
+    axi_dma axi_dma_rd axi_dma_wr""".split()), BLOCK[-1], str(REPO / "mmap/system/cpu_driver.sv"), str(HERE / "regs_system.sv")]
 STATUS = "'{REGS, 64'h10, 7'd2, STATUS}"
 
 
@@ -92,5 +97,45 @@ def lifts():
     return f"actions {', '.join(names)}; {len(ir.api_endpoints)} channels"
 
 
+def system():
+    ir = extract(SYSTEM, "regs_system")
+    (OUT / "system.maps").write_text(ir.dump() + "\n")
+    need(not ir.errors, f"{ir.errors[:1]}")
+    reached = reach(ir)
+    (OUT / "system.reach").write_text(dump(reached) + "\n")
+    want = {}                                               # initiator, direction -> {first address: (length, where)}
+    for d, regs, dma_rams in (("wr", WRITES, [1]), ("rd", READS, [0, 1])):
+        rams = [(0x10000, (0x10000, "regs_system.ram[0].mem.s_axi", 0)), (0x40000, (0x10000, "regs_system.ram[1].mem.s_axi", 0))]
+        want["regs_system.cpu.m_axi", d] = dict(rams) | {0x40000000 + a: (4, "regs_system.regs.s_axil", a) for a in regs}
+        want["regs_system.dma.m_axi", d] = dict(rams[i] for i in dma_rams)
+    got = {who: {p.lo: (p.hi - p.lo + 1, p.target, p.at) for p in pieces if p.target} for who, pieces in reached.items()}
+    need(got == want, f"computed reach is wrong, see {OUT}/system.reach")
+
+    log = simulate(OUT / "system", "tb_system", [*SYSTEM, str(HERE / "tb_system.sv")])
+    bad = re.findall("BAD.*|.*%Error.*|.*%Warning.*", log)
+    need(not bad, f"{bad[:3]}")
+    need(re.findall(r"COPY (\d+)", log) == ["16", "1", "200"], "a copy is missing")
+    port, block = re.findall(r"COUNT (\d+) (\d+)", log)
+    need(port == block and min(map(int, port)) > 0, f"accesses at the port {port}, at the registers {block}")
+    _, log = sh(OUT / "burst.sim", str(OUT / "system/Vtb_system"), "+burst", "+verilator+error+limit+1000000")
+    before, after = log.split("BURST\n")
+    who = set(re.findall(r"mmap (\S+?): ", after))
+    need("mmap" not in before and who and all(".adapter_map.rd" in w for w in who), f"a burst to the registers: complaints from {who}")
+    return (f"3 copies started by registers and ended by an interrupt, {port[0]} writes and {port[1]} reads of registers, no complaint; "
+            f"the CPU reaches all registers, the DMA none; a burst to them is reported by {', '.join(sorted(who))}")
+
+
+def synthesis():
+    rc, log = sh(OUT / "synthesis", "yosys", "-p", f"read_slang -DRV_IF_NO_ASSERT --top dma_regs {' '.join(BLOCK)}; synth -flatten; stat")
+    need(rc == 0, f"yosys fails, see {OUT}/synthesis.log")
+    ours = re.findall("^Warning.*", log, re.M)              # ABC has warnings of its own, about its method
+    need("0 errors, 0 warnings" in log and not ours and "reported 0 problems" in log, f"warnings, see {OUT}/synthesis.log: {ours[:2]}")
+    final = log[log.rindex("=== dma_regs"):]
+    need("LATCH" not in final, "a latch")
+    flops = sum(int(n) for n in re.findall(r"(\d+)\s+(?:[\d.]+\s+)?\$_\w*DFF\w*_", final))
+    need(flops > 0, "no flip-flops")
+    return f"{flops} flip-flops, no latch, no warning"
+
+
 if __name__ == "__main__":
-    sys.exit(harness.main(OUT, [block, moved, untied, lifts], sys.argv[1:]))
+    sys.exit(harness.main(OUT, [block, moved, untied, lifts, system, synthesis], sys.argv[1:]))

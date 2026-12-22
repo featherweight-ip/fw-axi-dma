@@ -169,7 +169,26 @@ address, is not taken for the port's map, and the port is reported as having non
 - the map read from the design, the answers in simulation to a write and a read of all 1024 words, and a list written by hand agree;
 - `STATUS` moved in the map, and nowhere else: answers and extracted map both follow;
 - each register does what the header of the file says, and `irq` follows done and enable;
-- the front end takes the behaviour (`dma_regs_core`) as three guarded actions.
+- the front end takes the behaviour (`dma_regs_core`) as three guarded actions;
+- yosys synthesizes the block without warnings or latches (with `RV_IF_NO_ASSERT`: it cannot read the assertion in `rv_if`).
+
+`mmap/regs/regs_system.sv` puts the block in a system: the system above with a third crossbar port, a 4 KB window that leads through
+verilog-axi's AXI-Lite adapter to the registers, and from there to the DMA. No tool or library module had to change. By hand, only the adapter got
+a map (what comes in goes out, at the same address); the crossbar's is made from its parameters and the registers' is their decoder.
+The `system` check of the same script:
+
+- in simulation the CPU fills RAM 0, programs the DMA, waits for `irq`, reads and clears `STATUS`, and finds the data in RAM 1. No map complains;
+- from the design alone, `reach.py` follows the CPU's addresses through two routes into single registers, and shows that the DMA cannot get there:
+
+```
+regs_system.cpu.m_axi reads
+  0x40000008..0x4000000b -> regs_system.regs.s_axil 0x8..0xb (REGS)
+  0x4000000c..0x4000000f -> nothing: not in regs_system.regs.rd_map       START: can only be written
+  0x40000010..0x40000013 -> regs_system.regs.s_axil 0x10..0x13 (REGS)
+```
+
+The adapter cuts a burst into words, and a route is one access in, one out. So the adapter's map also states that software sends only single words
+to the registers. A burst is reported by that map (`a_came_in`; tried with a read), although the hardware would carry it out.
 
 Limits: the map has no names for registers, only the number the decoder gives. That the block uses the decoder's result correctly is
 only simulated. The front end takes no pins but clock and reset, so `irq` is made outside the core, from the core's state.
