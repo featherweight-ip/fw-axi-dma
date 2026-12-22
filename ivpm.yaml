@@ -138,6 +138,10 @@ package:
       description: The solver behind zuspec-synth's proofs.
       src: pypi
       version: "==0.9.0"
+    - name: z3-solver
+      description: The z3 program, used by the hang check.
+      src: pypi
+      version: "==4.13.3.0"
     - name: pyslang
       src: pypi
       version: "==12.2.0"

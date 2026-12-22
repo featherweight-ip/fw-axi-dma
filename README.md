@@ -1,2 +1,28 @@
 # fw-axi-dma
 
+An AXI DMA written once, as intent, and realized differently for each question asked of it: can it hang, how fast is it,
+what may I change, where did it go wrong. It is the vehicle for a demo, and `axi_dma` from
+[verilog-axi](https://github.com/alexforencich/verilog-axi) is the reference it is checked against.
+
+| path | contents |
+|---|---|
+| `model/gform/` | the engines as named guarded actions on ready/valid channels (the main source) |
+| `model/pform/` | the same engines as sequential processes with blocking `get`/`put` |
+| `model/rv_if.sv`, `model/*_types_pkg.sv` | the channel library and the item types, shared by both forms |
+| `model/shell/` | the original's pins around our engines, so its `axi_dma.v` takes them unchanged |
+| `bench/` | one AXI bench for the original and both forms |
+| `checks/hang/` | the hang check, from source and AXI's rules ([README](checks/hang/README.md)) |
+
+The original is not copied here: it comes from `packages/verilog-axi`, unmodified and pinned.
+
+## Running
+
+```
+ivpm update && direnv allow                  # dependencies and tools, all pinned in ivpm.yaml
+direnv exec . python bench/run.py            # baseline: original, G-form, P-form; 4 configurations x 3 seeds
+direnv exec . checks/hang/run.sh             # hang check: 13 cases against their expected verdicts, about 25 s
+direnv exec . python bench/run.py gform --mutant rd-pace --strict    # a planted bug the normal bench misses
+```
+
+The baseline passes when every run is clean and each model's AXI trace (all AR, all AW, every byte written) equals the
+original's. The first run builds 12 simulators, two at a time.

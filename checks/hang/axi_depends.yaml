@@ -1,0 +1,21 @@
+# AXI4, the dependency rules between channels (what the other side may wait for), as seen by a manager.
+# Written from memory of IHI 0022 "Dependencies between channel handshake signals"; confirm before relying on it.
+# index: transactions are counted by its items (read: by the engine's own commands, one per descriptor)
+# groups: many items per transaction
+# environment: a legal subordinate may do these, so the manager must not depend on it not doing them.
+#   back: [transactions, position]: the event waited for is that much earlier; [0, 1] = the burst before
+# Everything else outside is assumed to come in the end: desc and axis items, status taken.
+protocol: AXI4
+write:
+  index: AW
+  groups: [W]
+  environment:
+    - {id: AW-W, event: AW.taken, may_wait_for: W.offered}     # taken as the whole burst: the strictest subordinate
+    - {id: W-AW, event: W.taken,  may_wait_for: AW.offered}
+    - {id: B-W,  event: B.offered, may_wait_for: W.taken}      # must: WVALID, WREADY and WLAST
+    - {id: B-AW, event: B.offered, may_wait_for: AW.taken}     # must
+read:
+  groups: [AR, R]
+  environment:
+    - {id: R-AR, event: R.offered, may_wait_for: AR.taken}                # must
+    - {id: AR-R, event: AR.taken, may_wait_for: R.taken, back: [0, 1]}    # accepts one burst at a time
