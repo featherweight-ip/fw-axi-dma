@@ -226,3 +226,6 @@ obj_dir/
 /.claude/
 /.cursor/
 /.codex/
+
+# Sources, not the Python build output that `lib/` above is about
+!/mmap/lib/
