@@ -2,7 +2,8 @@
 
   python checks/ppa/place.py [rd] [wr] [rd_cs ...] [--aw 32] [--dw 32] [--tight 1.0] [-v] [--detail]
 
-Designs: rd, wr as they are; _cs with carry_select, _data2 with two entries on the data channels, _both with both. If the plain
+Designs: rd, wr as they are; _cs with carry_select, _data2 with two entries on the data channels, _both with both;
+rd_orig, wr_orig: the original engines (verilog-axi), whose deep buffers become flops here. If the plain
 engine is in the list, the others are compared with it run by run; a change counts only if all runs agree on its sign.
 
 run.py makes the netlists, one per `fast` recipe; place.tcl places each at two core utilizations. Recipe and utilization have

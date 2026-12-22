@@ -66,7 +66,9 @@ def rewrite(rule, src, out, defs, *opts):
 # design: (side, the rewritten files it uses, by their name in made() of make)
 DESIGNS = {"rd": ("rd", ()), "rd_cs": ("rd", ("carry",)), "rd_seq": ("rd", ("seq",)), "rd_ov": ("rd", ("overlap",)),
            "rd_buf2": ("rd", ("buffer",)), "rd_data2": ("rd", ("data2",)), "rd_both": ("rd", ("carry", "data2")),
-           "wr": ("wr", ()), "wr_cs": ("wr", ("carry",)), "wr_data2": ("wr", ("data2",)), "wr_both": ("wr", ("carry", "data2"))}
+           "wr": ("wr", ()), "wr_cs": ("wr", ("carry",)), "wr_data2": ("wr", ("data2",)), "wr_both": ("wr", ("carry", "data2")),
+           "rd_orig": ("rd", ("orig",)), "wr_orig": ("wr", ("orig",))}  # the original engines, from verilog-axi
+ORIG = Path(__file__).resolve().parent / "orig"
 DATA = {"rd": ("r", "axis"), "wr": ("axis", "w")}
 
 
@@ -78,6 +80,8 @@ def make(ex, names, defs, base):
         before, buf = ROOT / "rules/overlap/example/rd_addr.sv", ("--set", "BUF=2")
         if kind == "seq":
             return before
+        if kind == "orig":
+            return ORIG / top.name
         out = base / kind
         out.mkdir(exist_ok=True)
         if kind == "carry":
@@ -100,6 +104,8 @@ def make(ex, names, defs, base):
 
 def files(side, swap):
     """Sources of an engine; swap: files that replace the G-form's file of the same name."""
+    if [f.parent for f in swap] == [ORIG]:
+        return [ROOT / f"model/{side}_eng_top_types_pkg.sv", PKG / f"verilog-axi/rtl/axi_dma_{side}.v", *swap]
     new = {f.stem: f for f in swap}
     if len(new) != len(swap) or not new.keys() <= set(MODS[side]):
         raise SystemExit(f"cannot use these files together in the {side} engine: {', '.join(map(str, swap))}")
