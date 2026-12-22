@@ -1,7 +1,7 @@
 """Area, shortest period and cycles of the engines before and after each rule. SYNTHESIS ONLY: no placement, no wires, ideal
 clock (sky130hd, tt, 25C, 1.8V). Real periods are longer, and a gain seen here can go away in placement.
 
-  python checks/ppa/run.py [--aw 32] [--dw 32] [-v]     -v also prints every synthesis recipe
+  python checks/ppa/run.py [--aw 32] [--dw 32] [--rule buffer] [-v]     -v also prints every recipe
 
 yosys synthesizes, OpenSTA times the netlist (inputs at 0, outputs due at the edge). The same engine gives periods from
 2.7 to 7.5 ns depending on the abc script, so one run proves nothing: every design goes through the same recipes and is
@@ -131,35 +131,49 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--aw", type=int, default=32)
     p.add_argument("--dw", type=int, default=32)
+    p.add_argument("--rule", choices=("carry_select", "overlap", "buffer"), help="this rule only")
     p.add_argument("-v", action="store_true")
     a = p.parse_args()
     defs, base = [f"AW={a.aw}", f"DW={a.dw}"], OUT / f"a{a.aw}d{a.dw}"
     base.mkdir(parents=True, exist_ok=True)
     before = ROOT / "rules/overlap/example/rd_addr.sv"
-    new = {k: base / k for k in ("carry", "overlap", "buffer")}
+    new = {k: base / k for k in ("carry", "overlap", "buffer", "data1", "data2")}
     for d in new.values():
         d.mkdir(exist_ok=True)
+
+    def deeper(side, first, second):
+        """Two entries on the channels the data goes through: the buffer rule twice, the second time on its own result."""
+        top, buf = f"{side}_eng_top.sv", ("--set", "BUF=2")
+        mid = rewrite("buffer", G / top, new["data1"] / top, defs, "--at", first, *buf)
+        return rewrite("buffer", mid, new["data2"] / top, defs, "--at", second, *buf)
+
+    rows = [x for x in (("carry_select read", "rd", "rd_cs"), ("carry_select write", "wr", "wr_cs"), ("overlap", "rd_seq", "rd_ov"),
+                        ("buffer cmd_a 1>2", "rd", "rd_buf2"), ("buffer r, axis 1>2", "rd", "rd_data2"),
+                        ("buffer axis, w 1>2", "wr", "wr_data2")) if not a.rule or x[0].startswith(a.rule)]
     with ThreadPoolExecutor(2) as ex:
+        data = [ex.submit(deeper, *x) for x in (("rd", "r", "axis"), ("wr", "axis", "w"))]
         made = [ex.submit(rewrite, *j) for j in (
             ("carry_select", G / "rd_addr.sv", new["carry"] / "rd_addr.sv", defs),
             ("carry_select", G / "wr_eng.sv", new["carry"] / "wr_eng.sv", defs),
             ("overlap", before, new["overlap"] / "rd_addr.sv", defs, "--at", "start"),
             ("buffer", G / "rd_eng_top.sv", new["buffer"] / "rd_eng_top.sv", defs, "--at", "cmd_a", "--set", "BUF=2"))]
         cs_rd, cs_wr, ov, buf = (m.result() for m in made)
+        rd_data, wr_data = (m.result() for m in data)
         designs = {"rd": ("rd", None), "wr": ("wr", None), "rd_cs": ("rd", cs_rd), "wr_cs": ("wr", cs_wr),
-                   "rd_seq": ("rd", before), "rd_ov": ("rd", ov), "rd_buf2": ("rd", buf)}
+                   "rd_seq": ("rd", before), "rd_ov": ("rd", ov), "rd_buf2": ("rd", buf),
+                   "rd_data2": ("rd", rd_data), "wr_data2": ("wr", wr_data)}
+        designs = {n: x for n, x in designs.items() if any(n in row[1:] for row in rows)}
         jobs = {}
         for n, (s, f) in designs.items():
             jobs[n, "engine"] = (n, s, f, f"{s}_eng_top", defs, base)
-            if n != "rd_buf2":
+            if n not in ("rd_buf2", "rd_data2", "wr_data2"):
                 jobs[n, "alone"] = (n + "_alone", s, f, "alone", defs, base)
         lat = {n: ex.submit(cycles, jobs[n, "engine"]) for n in designs if n.startswith("rd")}
         res = dict(zip(jobs, ex.map(measure, jobs.values())))
         lat = {n: f.result() for n, f in lat.items()}
     print(f"AW={a.aw} DW={a.dw}, synthesis only, no placement. Median of {len(KS)} fast recipes; change: smallest .. largest over them\n")
     print(f"{'rule':20}{'measured':9}{'area um2':>17}  {'change':28}{'period ns':>13}  {'change':30}{'own recipe ns':>14}")
-    for rule, b, n in (("carry_select read", "rd", "rd_cs"), ("carry_select write", "wr", "wr_cs"), ("overlap", "rd_seq", "rd_ov"),
-                       ("buffer cmd_a 1>2", "rd", "rd_buf2")):
+    for rule, b, n in rows:
         for part in ("alone", "engine"):
             if (n, part) in res:
                 x, y = res[b, part], res[n, part]
@@ -170,7 +184,7 @@ def main():
         for k, (ar, per, path) in r.items():
             print(f"  {n:8}{part:8}{k:9}{ar:8.0f}{per:7.2f}  {path}")
     print("\nread engine alone, cycles (memory answers after 10 cycles, nothing stalls)")
-    print(f"{'':10}" + "".join(f"{' '.join(x[:-1]):>22}" for x in lat["rd"]))
+    print(f"{'':10}" + "".join(f"{' '.join(x[:-1]):>22}" for x in next(iter(lat.values()))))
     for n, r in lat.items():
         print(f"{n:10}" + "".join(f"{x[-1]:>22}" for x in r))
 
