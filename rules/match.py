@@ -101,7 +101,7 @@ def starts_statement(t, i):
     """So that `y <= a + b;` inside `x = y <= a + b;`, a comparison, is not taken for an assignment."""
     prev = t[i - 1].text if i else ";"
     label = i > 2 and t[i - 2].text == ":" and t[i - 3].text == "begin"
-    return label or prev in (";", "begin", "end", "else", ")")
+    return label or prev in (";", "begin", "end", "else", ")", "`endif", "`else")
 
 
 def find(before, text):

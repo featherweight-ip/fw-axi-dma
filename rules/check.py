@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check one rule on one source file: does it match, do its conditions hold, is it proved, what does it change?
 
-Usage: check.py <rule folder> <file.sv> [--at ACTION|LINE] [--set K=V ...] [-D NAME=V ...] [-o out.sv]
+Usage: check.py <rule folder> <file.sv> [--at ACTION|LINE|CHANNEL] [--set K=V ...] [-D NAME=V ...] [-o out.sv]
 Exit: 0 every match accepted, 1 a match refused, 2 no match. README.md has the format."""
 import argparse
 import dataclasses as dc
@@ -299,7 +299,7 @@ def whole_operands(site):
 
 def check(rule, design, m, params, say=print):
     """Check one match. Returns the rewritten file text, or None if refused."""
-    say(f"\n== {rule.name} at {design.path.name}:{m.line}, action {m.action}\n   matched     {' '.join(m.text.split())}")
+    say(f"\n== {rule.name} at {design.path.name}:{m.line}{f', action {m.action}' if m.action else ''}\n   matched     {' '.join(m.text.split())}")
     for n, v in m.bind.items():
         say(f"               ${n} = {' '.join(v.split())}")
     bad, assumed = [], list(getattr(rule, "ASSUMES", []))
@@ -352,14 +352,14 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("rule")
     ap.add_argument("file")
-    ap.add_argument("--at", help="only the match in this action, or on this line")
+    ap.add_argument("--at", help="only the match in this action, on this line, or of this channel ($chan)")
     ap.add_argument("--set", nargs="*", default=[], metavar="K=V", help="rule parameters")
     ap.add_argument("-D", action="append", default=[], metavar="NAME=V", help="a define, such as DW=64")
     ap.add_argument("-o", help="write the rewritten file (one accepted match)")
     a = ap.parse_args(argv)
     rule, design = load_rule(a.rule), Design(a.file, {"RV_BUF": 1, **pairs(a.D)})
     params = {**getattr(rule, "PARAMS", {}), **pairs(a.set)}
-    ms = [m for m in find(rule.before, design.text) if a.at is None or a.at in (m.action, str(m.line))]
+    ms = [m for m in find(rule.before, design.text) if a.at is None or a.at in (m.action, str(m.line), m.bind.get("chan"))]
     print(f"{rule.name}: {rule.TITLE}\n{len(ms)} match{'' if len(ms) == 1 else 'es'} in {design.path.name}")
     if not ms:
         return 2

@@ -5,6 +5,7 @@ search for rules, choose between them or put them in order: a person or a tool p
 
 ```
 direnv exec . python rules/check.py rules/carry_select model/gform/rd_addr.sv -D AW=32 [--at issue_ar] [-o new.sv]
+direnv exec . python rules/check.py rules/buffer model/gform/rd_eng_top.sv --at cmd_a --set BUF=2     # --at a channel
 direnv exec . python -m pytest -q rules          # the checker accepts, and refuses for each reason it should
 ```
 
@@ -67,7 +68,10 @@ def prove(site): return Proof(status, what, detail)
   the cycle times, not the order between channels, and not that the engine still makes progress.
 - `prove_overlap` needs rv_if ports only, one clock and reset, one `load` or `pop` call per channel, and no memories; it
   refuses anything else. A transfer cut off by a reset is not compared.
-- The matcher, slang, yosys and z3 are trusted.
+- `prove_fifo` (`fifo.py`) covers one channel by itself: `before.sv` and `after.sv`, with the design's own `rv_if.sv`, each against
+  an ideal queue, by induction, so for any length of time. It assumes that no module lets an item depend on timing, and it
+  says nothing about the engine's progress: fewer items can hang an engine, so run the hang check.
+- The matcher, slang, yosys, sby, z3 and bitwuzla are trusted.
 
 ## Rules
 
@@ -75,3 +79,4 @@ def prove(site): return Proof(status, what, detail)
 |---|---|
 | `overlap` | accepted on `overlap/example/rd_addr.sv` (`--at start`), and gives `model/gform/rd_addr.sv` back: AW 16, 32 and 64. The relation between the two forms is made from the action and its flag; nothing about `rd_addr` is typed in. Refused with the reason in words, read from the source before the proof: an action that clears the flag without waiting for it, a register written by one side and used by the other, an action that writes more than its flag, a load that never tests `room`. The tests check that the proof refuses each of these by itself too. **One module only**: no other file in `model/gform` has a done flag to drop, and a write engine split by hand to have one is refused: it pops one channel in two places, and the proof then starts from states that look unreachable, which it has no way to rule out. No clear speed gain on the bench |
 | `carry_select` | accepted on both engines with K=13, S=6: AW and DW 32 and 64, aligned and unaligned. Refused with K=6 at DW=32: a burst can be 64 bytes. Both engines rewritten: the original's traces and the G-form's cycle counts at AW 16 (also strict) and 32, DW 32 and 64, aligned and unaligned, 3 seeds; hang report the same as before the rewrite |
+| `buffer` | on a channel's declaration in `model/gform/*_eng_top.sv` (`--at` the channel, `--set BUF=n`). Accepted on `cmd_a`, `cmd_d`, `r`, `ar`, `ent_e` and `desc`, 1 to 2 (and `ent_e` to 4), and back from 2 to 1 on `cmd_d`; the report gives the capacity: `cmd_a: 2 items -> 4 items`. A channel between two modules has a buffer on each side, so it grows by two items at a time, a channel to the pins by one. BUF is a power of two. The model has 1 everywhere and the G-form needs 1, so an entry can only be taken out of a channel made deeper before. Tested with `rv_if.sv` broken in five ways (drops, repeats, swaps, overfills, wastes space): each is refused with a counterexample from a reset. The invariant names registers of `rv_if`, nothing of an engine |
