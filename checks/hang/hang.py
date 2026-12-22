@@ -2,7 +2,11 @@
 """Can this engine hang? From its SystemVerilog source (P- or G-form) through Zuspec IR, plus AXI's rules.
 
 Usage: run.sh [case ...]          (no argument: every case, against its expected verdict)
+       hang.py [case ...] --with FILE ... [--aw N] [--dw N]
+           the G-form cases with these files in place of the engine's files of the same name, mutants included (their
+           edit is made on the new file). No case named: every G-form case that uses one of the files
 README.md has the method and its limits."""
+import argparse
 import collections
 import sys
 import time
@@ -260,10 +264,12 @@ case("rd-mut-pace", "hang", "G-form mutant: the command waits until the ARs are 
      buf=1, edit={"rd_addr.sv": partial(mutate, "rd-pace")}, **RD)
 
 
-def read(k):
+def read(k, swap=None, defines=None):
+    """swap: {file name: path}, used in place of the case's own file of that name."""
     d = MODEL / k["src"]
-    files = [MODEL / "rv_if.sv", MODEL / f"{k['top']}_types_pkg.sv"] + [d / f"{m}.sv" for m in k["mods"] + [k["top"]]]
-    return load(files, k["top"], {"RV_BUF": k["buf"], **({"UNAL": 1} if k.get("unal") else {})}, k.get("edit"))
+    files = [MODEL / "rv_if.sv", MODEL / f"{k['top']}_types_pkg.sv"] + [
+        (swap or {}).get(f"{m}.sv", d / f"{m}.sv") for m in k["mods"] + [k["top"]]]
+    return load(files, k["top"], {"RV_BUF": k["buf"], **({"UNAL": 1} if k.get("unal") else {}), **(defines or {})}, k.get("edit"))
 
 
 def show(e, g):
@@ -276,10 +282,10 @@ def show(e, g):
         + ("   [burst before]" if e.lag[1] > 0 else "   [any of them]" if e.lag[1] == ANY else "")
 
 
-def run(name, verbose=True):
+def run(name, verbose=True, swap=None, defines=None):
     k = CASES[name]
     proto = yaml.safe_load((HERE / "axi_depends.yaml").read_text())
-    comps, chans = read(k)
+    comps, chans = read(k, swap, defines)
     t = time.time()
     proto = proto["read" if k["top"].startswith("rd") else "write"]
     try:
@@ -315,9 +321,28 @@ def run(name, verbose=True):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--list"]:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cases", nargs="*", metavar="case")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--with", dest="swap", nargs="+", type=Path, default=[], metavar="FILE")
+    ap.add_argument("--aw", type=int)
+    ap.add_argument("--dw", type=int)
+    a = ap.parse_args()
+    if a.list:
         sys.exit(print("\n".join(CASES)))
-    names = sys.argv[1:] or list(CASES)
-    ok = [run(n) for n in names]
+    swap = {f.name: f for f in a.swap}
+    if len(swap) != len(a.swap):
+        ap.error("--with: two files have the same name")
+    uses = {n: {f"{m}.sv" for m in k["mods"] + [k["top"]]} & swap.keys() if k["src"] == "gform" else set()
+            for n, k in CASES.items()}
+    names = a.cases or [n for n in CASES if uses[n] or not swap]
+    if bad := [n for n in names if n not in CASES]:
+        ap.error(f"no case {', '.join(bad)}")
+    if swap and (bad := [n for n in names if not uses[n]]):
+        ap.error(f"--with changes nothing in {', '.join(bad)}")
+    if unused := swap.keys() - set().union(*(uses[n] for n in names)):
+        ap.error(f"--with: no case here uses {', '.join(sorted(unused))}")
+    defines = {k: v for k, v in (("AW", a.aw), ("DW", a.dw)) if v}
+    ok = [run(n, swap=swap, defines=defines) for n in names]
     print(f"\n{sum(ok)}/{len(ok)} as expected")
     sys.exit(0 if all(ok) else 1)

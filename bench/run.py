@@ -4,6 +4,8 @@
                                            two jobs at a time; the models' traces must equal the original's
   run.py gform [--cfg dw32] [--seeds 1 2]  one design
   run.py gform --mutant rd-pace --strict   with a planted bug (checks/hang/mutate.py), also with strict subordinates
+  run.py --with new/rd_addr.sv --aw 32     the original, the G-form, and the G-form with these files in place of its own
+                                           (from rules/check.py -o, made with the same AW and DW)
 
 Designs: orig (verilog-axi, unmodified), gform, pform (model/). Strict subordinates are legal but awkward: +awaitw takes no
 AW before W data, +rout=1 accepts one read burst at a time. Builds are kept in rundir/bench and reused while the sources
@@ -42,17 +44,23 @@ def sources(design):
     return fs + [ROOT / "bench/bench.sv"]
 
 
-def build(design, cfg, buf=1, mutant=None, maxout=4):
-    """The simulator's path. Copies nothing back: a mutant is edited in the build directory."""
+def build(design, cfg, buf=1, mutant=None, maxout=4, swap=(), aw=None):
+    """The simulator's path. Copies nothing back: a mutant is edited in the build directory. swap: files used in place of
+    the design's files of the same name (before the mutant's edit)."""
     texts = {f: f.read_text() for f in sources(design)}
+    for new in map(Path, swap):
+        f = ROOT / "model" / design / new.name
+        if f not in texts:
+            raise SystemExit(f"--with {new}: {design} has no {new.name}")
+        texts[f] = new.read_text()
     if mutant:
         name = "wr_eng.sv" if mutant == "mut" else "rd_addr.sv"
         f = ROOT / "model" / design / name
         texts[f] = mutate(mutant, texts[f])
-    opts = CFGS[cfg] + [f"-DRV_BUF={buf}", f"-DMAXOUT={maxout}"]
+    opts = CFGS[cfg] + [f"-DRV_BUF={buf}", f"-DMAXOUT={maxout}"] + ([f"-DAW={aw}"] if aw else [])
     ver = subprocess.run(["verilator", "--version"], capture_output=True, text=True, check=True).stdout
     key = hashlib.sha256("\0".join([ver, *opts, *(f"{f.name}\0{t}" for f, t in texts.items())]).encode()).hexdigest()[:12]
-    d = OUT / f"{design}-{cfg}{'-' + mutant if mutant else ''}-b{buf}-{key}"
+    d = OUT / f"{design}-{cfg}{'-with' if swap else ''}{'-' + mutant if mutant else ''}-b{buf}-{key}"
     if not (d / "ok").exists():
         (d / "src").mkdir(parents=True, exist_ok=True)
         for f, t in texts.items():
@@ -83,8 +91,8 @@ def sim(d, seed, mode=NORMAL, limit=400000, extra=()):
         ("HANG " + st) if hang else "ok" if clean else "FAIL " + " | ".join(b or r.stdout.splitlines()[-2:]), trc
 
 
-def one(design, cfg, seeds, buf=1, mutant=None, strict=False, maxout=4):
-    d = build(design, cfg, buf, mutant, maxout)
+def one(design, cfg, seeds, buf=1, mutant=None, strict=False, maxout=4, swap=(), aw=None):
+    d = build(design, cfg, buf, mutant, maxout, swap, aw)
     return [(design, cfg, s, m, *sim(d, s, m)) for s in seeds for m in ((NORMAL, *STRICT) if strict else (NORMAL,))]
 
 
@@ -93,22 +101,25 @@ def show(rows):
         print(f"{design:6} {cfg:6} seed {s} {m:8} cycles {cyc:7}  {text}", flush=True)
 
 
-def baseline(seeds):
-    jobs = [(d, c) for c in CFGS for d in DESIGNS]
+def baseline(seeds, swap=(), aw=None, strict=False):
+    """Every design in every configuration, traces against the original's. With swap: original, G-form, swapped G-form."""
+    cols = {"orig": (), "gform": (), "with": swap} if swap else dict.fromkeys(DESIGNS, ())
+    jobs = [(d, c) for c in CFGS for d in cols]
     with ThreadPoolExecutor(2) as ex:         # one build peaks at about 300 MB
-        res = dict(zip(jobs, ex.map(lambda j: one(*j, seeds), jobs)))
+        res = dict(zip(jobs, ex.map(lambda j: one("gform" if j[0] == "with" else j[0], j[1], seeds, strict=strict,
+                                                 swap=cols[j[0]], aw=aw), jobs)))
     bad = 0
-    print(f"{'config':8}{'seed':6}" + "".join(f"{d + ' cycles':>16}" for d in DESIGNS) + "   traces")
+    print(f"{'config':8}{'seed':6}{'mode':10}" + "".join(f"{d + ' cycles':>16}" for d in cols) + "   traces")
     for c in CFGS:
-        for i, s in enumerate(seeds):
-            row = [res[d, c][i] for d in DESIGNS]
+        for row in zip(*(res[d, c] for d in cols)):
+            s, mode = row[0][2:4]
             ref = row[0][7].read_bytes()
             same = all(r[7].read_bytes() == ref for r in row) and len(ref) > 0
             ok = all(r[4] for r in row) and same
             bad += not ok
-            print(f"{c:8}{s:<6}" + "".join(f"{r[5]:16}" for r in row) + "   " + ("same" if same else "DIFFER")
+            print(f"{c:8}{s:<6}{mode:10}" + "".join(f"{r[5]:16}" for r in row) + "   " + ("same" if same else "DIFFER")
                   + ("" if ok else "   " + "; ".join(r[6] for r in row)))
-    n = len(CFGS) * len(seeds)
+    n = sum(len(res["orig", c]) for c in CFGS)
     print(f"\n{n - bad}/{n} pass with traces equal to the original's")
     return bad
 
@@ -122,12 +133,17 @@ def main():
     p.add_argument("--maxout", type=int, default=4, help="descriptors in flight per direction")
     p.add_argument("--mutant", choices=EDITS)
     p.add_argument("--strict", action="store_true", help="also run each strict subordinate")
+    p.add_argument("--with", dest="swap", nargs="+", default=[], metavar="FILE",
+                   help="use these files in place of the G-form's files of the same name")
+    p.add_argument("--aw", type=int, help="address width (default 16)")
     a = p.parse_args()
+    if a.swap and a.design not in (None, "gform"):
+        p.error("--with replaces files of the G-form")
     if not a.design:
-        return 1 if baseline(a.seeds) else 0
+        return 1 if baseline(a.seeds, a.swap, a.aw, a.strict) else 0
     if a.mutant and a.design != "gform":
         p.error("the mutants are edits of the G-form")
-    rows = one(a.design, a.cfg, a.seeds, a.buf, a.mutant, a.strict, a.maxout)
+    rows = one(a.design, a.cfg, a.seeds, a.buf, a.mutant, a.strict, a.maxout, a.swap, a.aw)
     show(rows)
     return 0 if all(r[4] for r in rows) else 1
 

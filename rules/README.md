@@ -8,6 +8,15 @@ direnv exec . python rules/check.py rules/carry_select model/gform/rd_addr.sv -D
 direnv exec . python -m pytest -q rules          # the checker accepts, and refuses for each reason it should
 ```
 
+An accepted rewrite then goes through the whole-engine checks, in place of the engine's own file:
+
+```
+direnv exec . python bench/run.py --with new/rd_addr.sv new/wr_eng.sv --aw 32 --strict      # traces against the original's
+direnv exec . python checks/hang/hang.py --with new/rd_addr.sv new/wr_eng.sv --aw 32        # every G-form hang case
+```
+
+`after.sv` has its widths as numbers: make the file with the AW and DW it will run with. The tools do not check this.
+
 ## The folder
 
 | file | contents |
@@ -61,4 +70,4 @@ def prove(site): return Proof(status, what, detail)
 
 | rule | state |
 |---|---|
-| `carry_select` | accepted on both engines with K=13, S=6: AW and DW 32 and 64, aligned and unaligned. Refused with K=6 at DW=32: a burst can be 64 bytes |
+| `carry_select` | accepted on both engines with K=13, S=6: AW and DW 32 and 64, aligned and unaligned. Refused with K=6 at DW=32: a burst can be 64 bytes. Both engines rewritten: the original's traces and the G-form's cycle counts at AW 16 (also strict) and 32, DW 32 and 64, aligned and unaligned, 3 seeds; hang report the same as before the rewrite |
