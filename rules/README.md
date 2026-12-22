@@ -9,7 +9,8 @@ direnv exec . python rules/check.py rules/buffer model/gform/rd_eng_top.sv --at 
 direnv exec . python -m pytest -q rules          # the checker accepts, and refuses for each reason it should
 ```
 
-An accepted rewrite then goes through the whole-engine checks, in place of the engine's own file:
+The checker runs the hang check itself, on the whole engine with the rewritten text in it (step 5 below). The bench is
+separate, and so is the hang check for other widths, for unaligned transfers or with the planted bugs:
 
 ```
 direnv exec . python bench/run.py --with new/rd_addr.sv new/wr_eng.sv --aw 32 --strict      # traces against the original's
@@ -53,11 +54,17 @@ def prove(site): return Proof(status, what, detail)
    can be met.
 4. **Effect on waits and buffers.** Read from the source before and after, with the hang check's own extraction
    (`checks/hang/skeleton.py`), and compared with `EFFECT`. A change the rule does not claim refuses it, and so does a
-   claimed change that does not happen. **This is not the hang check**: that must still run on the rewritten engine.
-5. **Verdict.** `ACCEPTED`, or `REFUSED` with every reason. `-o` writes only an accepted rewrite, never into `model/`.
+   claimed change that does not happen.
+5. **Hang check.** After every rewrite, on the whole engine: the rewritten text with the files beside it, or with the
+   model's where there is none. It is the search of `checks/hang`, on what step 4 read. A possible hang refuses the
+   rewrite and prints who waits for whom, and whether the original has a cycle too; an engine it cannot judge is refused.
+   To apply several rules, keep the rewritten files in one folder: each check then sees the ones before it.
+6. **Verdict.** `ACCEPTED`, or `REFUSED` with every reason. `-o` writes only an accepted rewrite, never into `model/`.
 
 ## Limits
 
+- The hang check is a search, not a proof, and can raise a false alarm (`checks/hang/README.md`): it then refuses a
+  rewrite that is fine. Confirm a hang on the bench with `--strict`.
 - A verdict holds for the printed configuration (widths, buffers) only.
 - `EFFECT` that names a change is compared as "changed or not"; the words are for the reader.
 - `prove_at` looks at one cycle, from any state. A fact that needs history (an invariant) is refused, and the
@@ -70,7 +77,7 @@ def prove(site): return Proof(status, what, detail)
   refuses anything else. A transfer cut off by a reset is not compared.
 - `prove_fifo` (`fifo.py`) covers one channel by itself: `before.sv` and `after.sv`, with the design's own `rv_if.sv`, each against
   an ideal queue, by induction, so for any length of time. It assumes that no module lets an item depend on timing, and it
-  says nothing about the engine's progress: fewer items can hang an engine, so run the hang check.
+  says nothing about the engine's progress: fewer items can hang an engine, and only the hang check sees that.
 - The matcher, slang, yosys, sby, z3 and bitwuzla are trusted.
 
 ## Rules

@@ -7,7 +7,7 @@ TITLE = "two steps that ran one after the other run together"
 EFFECT = {"waits": "$b and what follows it no longer come after the action that sets $f", "buffers": "same"}
 ASSUMES = ["the environment's items do not depend on timing, or on the order between channels",
            "the file obeyed the channel rules (never pops an empty channel) before the rewrite",
-           "progress is not proved: run the hang check on the rewritten engine"]
+           "the proof does not cover progress: the hang line does, and that is a search, not a proof"]
 
 
 def opposed(g, h):

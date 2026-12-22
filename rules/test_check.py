@@ -23,6 +23,7 @@ def prove(s):
 SWAP = ("$r <= $a + $b;", "$r <= $b + $a;")
 COMB = 'prove_comb(s, "r", ["a", "b"])'
 GUARD = "if ($g:any) begin : issue_cmd"
+AR = "if ($g:any) begin : issue_ar"
 
 
 @pytest.fixture
@@ -72,11 +73,11 @@ def test_bounded_is_not_proved(run):
     assert rc == 1 and "REFUSED     proof bounded" in out
 
 
-@pytest.mark.parametrize("claim, rc", [("same", 1), ("the command also waits for room on ar", 0)])
+@pytest.mark.parametrize("claim, rc", [("same", 1), ("the ARs also wait for room on cmd", 0)])
 def test_new_wait_must_be_claimed(run, claim, rc):
     # the proof is stubbed: this is about the effect only
-    got, out = run(GUARD, "if (($g) && ar.room) begin : issue_cmd", waits=claim, proof='Proof(PROVED, "stub")')
-    assert got == rc and "CHANGED: a.issue_cmd" in out and "ar.room" in out
+    got, out = run(AR, "if (($g) && cmd.room) begin : issue_ar", waits=claim, proof='Proof(PROVED, "stub")')
+    assert got == rc and "CHANGED: a.issue_ar" in out and "cmd.room" in out
 
 
 @pytest.fixture

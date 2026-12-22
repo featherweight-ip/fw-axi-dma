@@ -229,17 +229,21 @@ def plus(a, b):
     return a[0] + b[0], max(a[1] + b[1], ANY)       # ANY stays ANY
 
 
+WR = dict(top="wr_eng_top", mods=["wr_eng", "wr_sts_chan", "wr_sts"], bind={"e_aw": "AW", "e_w": "W", "s_b": "B"})
+RD = dict(top="rd_eng_top", mods=["rd_addr", "rd_cmd_chan", "rd_data"], bind={"a_ar": "AR", "d_r": "R"})
+
+
+def graph(sks, chans, top, bufs=None):
+    """The waits of a whole engine, from the skeleton of each instance: `.cycle()` is the verdict. rules/check.py uses it."""
+    proto = yaml.safe_load((HERE / "axi_depends.yaml").read_text())["read" if top == RD["top"] else "write"]
+    return Graph(sks, chans, proto, next(k["bind"] for k in (RD, WR) if k["top"] == top), bufs)
+
+
 CASES = {}
 
 
 def case(name, expect, doc, **kw):
     CASES[name] = dict(expect=expect, doc=doc, **kw)
-
-
-WR = dict(top="wr_eng_top", mods=["wr_eng", "wr_sts_chan", "wr_sts"], bind={"e_aw": "AW", "e_w": "W", "s_b": "B"})
-
-
-RD = dict(top="rd_eng_top", mods=["rd_addr", "rd_cmd_chan", "rd_data"], bind={"a_ar": "AR", "d_r": "R"})
 
 
 case("p-buf0", "hang", "P-form write engine, no channel buffers", src="pform", buf=0, **WR)
@@ -284,13 +288,11 @@ def show(e, g):
 
 def run(name, verbose=True, swap=None, defines=None):
     k = CASES[name]
-    proto = yaml.safe_load((HERE / "axi_depends.yaml").read_text())
     comps, chans = read(k, swap, defines)
     t = time.time()
-    proto = proto["read" if k["top"].startswith("rd") else "write"]
     try:
         sks = {i: skeleton(c) for i, c in comps.items()}
-        g = Graph(sks, chans, proto, k["bind"])
+        g = graph(sks, chans, k["top"])
     except Unsupported as e:
         print(f"\n== {name}: {k['doc']}\n   REFUSED: {e}{'' if k['expect'] == 'refused' else '   UNEXPECTED'}")
         return k["expect"] == "refused"
@@ -313,7 +315,7 @@ def run(name, verbose=True, swap=None, defines=None):
         fixes = []
         for c in {e.chan.name: e.chan for e in cyc if e.chan is not None and e.chan.prod}.values():
             for b in range(g.cap(c)[1] + 1, 9):
-                if Graph(sks, chans, proto, k["bind"], {c.name: b}).cycle() is None:
+                if graph(sks, chans, k["top"], {c.name: b}).cycle() is None:
                     fixes.append(f"buffer {b} on {g.role.get(c.name, c.name)}")
                     break
         print("   removed by: " + ("; or ".join(fixes) or "no single buffer up to 8"))

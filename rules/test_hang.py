@@ -1,0 +1,79 @@
+"""Every rewrite is judged with the hang check on the whole engine, made from the rewritten text."""
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import check                    # noqa: E402
+from mutate import mutate       # noqa: E402
+from test_check import AR, GUARD, run    # noqa: E402,F401
+
+GFORM = HERE.parent / "model/gform"
+STUB = 'Proof(PROVED, "stub")'      # these tests are about the hang check only
+
+
+def engine(folder, file, mutant):
+    """The engine of `file` in a folder of its own, with one planted bug. Returns the folder."""
+    folder.mkdir()
+    for f in GFORM.glob(file[:3] + "*.sv"):
+        (folder / f.name).write_text(f.read_text())
+    (folder / file).write_text(mutate(mutant, (GFORM / file).read_text()))
+    return folder
+
+
+def buffer(capsys, file, chan, *args):
+    rc = check.main([str(HERE / "buffer"), str(file), "--at", chan, *args])
+    return rc, capsys.readouterr().out
+
+
+def test_claimed_wait_that_can_hang_is_refused(run):    # noqa: F811
+    rc, out = run(GUARD, "if (($g) && ar.room) begin : issue_cmd", waits="also waits for room on ar", proof=STUB)
+    assert rc == 1 and "hang        POSSIBLE in rd_eng_top after the rewrite; the original has none" in out
+    assert "AR item" in out and out.rstrip().endswith("REFUSED     the rewritten engine can hang")
+
+
+def test_claimed_wait_that_cannot_hang_is_accepted(run):    # noqa: F811
+    rc, out = run(AR, "if (($g) && cmd.room) begin : issue_ar", waits="also waits for room on cmd", proof=STUB)
+    assert rc == 0 and "CHANGED: a.issue_ar" in out and "hang        none" in out
+
+
+def test_buffer_that_an_engine_needs_can_be_added_but_not_taken_out(tmp_path, capsys):
+    """A W beat that waits for room on AW needs two entries there (g-mut-buf1 and g-mut-buf2 of the hang check)."""
+    d = engine(tmp_path / "e", "wr_eng.sv", "mut")
+    top, deep = d / "wr_eng_top.sv", tmp_path / "deep.sv"
+    rc, out = buffer(capsys, top, "aw", "--set", "BUF=2", "-o", str(deep))
+    assert rc == 0 and "hang        none" in out
+    top.write_text(deep.read_text())
+    rc, out = buffer(capsys, top, "aw", "--set", "BUF=1")
+    assert rc == 1 and "proof       proved" in out and "the original has none" in out
+    assert out.rstrip().endswith("REFUSED     the rewritten engine can hang")
+
+
+def test_hang_in_a_file_beside_it_is_seen(tmp_path, capsys):
+    d = engine(tmp_path / "e", "rd_addr.sv", "rd-pace")
+    rc, out = buffer(capsys, d / "rd_eng_top.sv", "cmd_a", "--set", "BUF=2")
+    assert rc == 1 and "the original has a wait cycle too" in out
+
+
+def test_no_verdict_is_a_refusal(run, monkeypatch):    # noqa: F811
+    def no(*_):
+        raise check.Unsupported("cannot tell")
+    monkeypatch.setattr(check.hang, "graph", no)
+    rc, out = run("$r <= $a + $b;", "$r <= $b + $a;")
+    assert rc == 1 and "hang        UNDECIDED: cannot tell" in out and "ACCEPTED" not in out
+
+
+@pytest.mark.parametrize("case, file, mutant", [("rd", "rd_addr.sv", None), ("g-buf1", "wr_eng.sv", None),
+                                                ("rd-mut-last", "rd_addr.sv", "rd-last")])
+def test_same_verdict_and_cycle_as_the_hang_check(tmp_path, capsys, case, file, mutant):
+    d = GFORM if mutant is None else engine(tmp_path / "e", file, mutant)
+    design = check.Design(d / file, {"RV_BUF": 1})
+    cycle, _ = design.hang(design.contract()[2])
+    capsys.readouterr()
+    assert check.hang.run(case)
+    out = capsys.readouterr().out
+    want = re.search(r"POSSIBLE HANG", out) is not None
+    assert bool(cycle) == want and all(w in " ".join(out.split()) for w in cycle)

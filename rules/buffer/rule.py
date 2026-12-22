@@ -9,7 +9,7 @@ PARAMS = {"BUF": 2}
 EFFECT = {"waits": "same", "buffers": "$chan holds BUF items for each side that has a buffer"}
 ASSUMES = ["no item depends on timing: a module's items are the same whenever its channels are ready",
            "no module loads or pops while in reset, or twice in one cycle",
-           "progress of the engine is not proved: run the hang check on the rewritten engine, above all with fewer items"]
+           "the proof does not cover progress: the hang line does, and that is a search, not a proof"]
 
 
 def bind(s):

@@ -9,6 +9,8 @@ direnv exec . checks/hang/run.sh [case ...]                          # all 13 ca
 direnv exec . python bench/run.py gform --mutant <name> --strict     # the same verdict in the bench
 ```
 
+`rules/check.py` runs the same search after every rewrite, on the rewritten engine.
+
 ## Results
 
 "Strict" is a legal but awkward subordinate: `+awaitw` for writes (no AWREADY before W data), `+rout=1` for reads (accepts

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check one rule on one source file: does it match, do its conditions hold, is it proved, what does it change?
+"""Check one rule on one source file: does it match, do its conditions hold, is it proved, what does it change, can it hang?
 
 Usage: check.py <rule folder> <file.sv> [--at ACTION|LINE|CHANNEL] [--set K=V ...] [-D NAME=V ...] [-o out.sv]
 Exit: 0 every match accepted, 1 a match refused, 2 no match. README.md has the format."""
@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path[:0] = [str(HERE), str(ROOT / "checks/hang")]
 
+import hang                                                 # noqa: E402
 import pyslang                                              # noqa: E402
 from load import load, top_instance                         # noqa: E402
 from match import fill, find                                # noqa: E402
@@ -254,16 +255,22 @@ class Design:
         return Widths({n: got[k] for n, t in wanted.items() if (k := " ".join(t.split())) in got})
 
     def contract(self, text=None):
-        """What the hang check sees: each module's waits, and each channel's buffering. Derived, never declared."""
+        """What the hang check sees: each module's waits, and each channel's buffering. Derived, never declared. Third,
+        what `hang` needs."""
         edit = {self.path.name: lambda _t: text} if text is not None else None
         comps, chans = load(self.files, self.top, self.defines, edit)
-        waits = {}
-        for i, c in comps.items():
-            for s in (sk := skeleton(c)).sites:
+        waits, sks = {}, {i: skeleton(c) for i, c in comps.items()}
+        for i, sk in sks.items():
+            for s in sk.sites:
                 waits[f"{i}.{s.name}"] = ("moves " + ", ".join(sorted(f"{p} {d}" for p, d in s.ops)) + "; needs "
                                           + ", ".join(sorted(f"{p}.{n}" for p, n in s.needs)) + "; after "
                                           + ", ".join(sorted(str(p or "reset") for p in sk.preds[s.name])))
-        return waits, {n: f"{ch.cap} items" for n, ch in chans.items()}
+        return waits, {n: f"{ch.cap} items" for n, ch in chans.items()}, (sks, chans)
+
+    def hang(self, found):
+        """The hang check on the whole engine: (the waits in a cycle, or none; what the verdict takes for granted)."""
+        g = hang.graph(*found, self.top)
+        return [" ".join(hang.show(e, g).split()) for e in g.cycle() or ()], g.assumed()
 
 
 def changes(old, new):
@@ -327,21 +334,47 @@ def check(rule, design, m, params, say=print):
 
     text = design.rewritten(m, rule.after, site.bind)
     try:
-        old, new = design.contract(), design.contract(text)
+        (*old, was), (*new, now) = design.contract(), design.contract(text)
         for what, a, b in zip(("waits", "buffers"), old, new):
             diff, claim = changes(a, b), rule.EFFECT[what]
             say(f"   {what:11} {'unchanged' if not diff else 'CHANGED: ' + '; '.join(diff)}   (rule says: {claim})")
             if bool(diff) != (claim != "same"):
                 bad.append(f"{what} {'change' if diff else 'do not change'}, but the rule says: {claim}")
+        checked = True
     except (Unsupported, SystemExit) as e:
         say(f"   waits       not derived: {e}")
         bad.append("the effect on waits and buffers could not be derived")
+        checked = False
+    if checked:
+        bad += hang_check(design, was, now, assumed, say)
+    else:
+        say("   hang        not checked: it needs the waits")
 
     say("   assumed     " + "\n               ".join(assumed + [
         "this configuration only: " + (", ".join(f"{k}={v}" for k, v in design.defines.items()) or "the defaults"),
         "slang, yosys and z3 are right, and so is the text matcher"]))
     say(f"   {'REFUSED     ' + '; '.join(bad) if bad else 'ACCEPTED'}")
     return None if bad else text
+
+
+def hang_check(design, was, now, assumed, say):
+    """The hang check on the rewritten engine: reasons to refuse. A hang refuses the rewrite even if the original has one."""
+    try:
+        cycle, needs = design.hang(now)
+    except Unsupported as e:
+        say(f"   hang        UNDECIDED: {e}")
+        return ["the hang check cannot judge the rewritten engine"]
+    assumed += needs
+    if not cycle:
+        say(f"   hang        none: no wait cycle in {design.top} after the rewrite")
+        return []
+    try:
+        before = "the original has a wait cycle too" if design.hang(was)[0] else "the original has none"
+    except Unsupported as e:
+        before = f"the original cannot be judged: {e}"
+    say(f"   hang        POSSIBLE in {design.top} after the rewrite; {before}. Each waits for the next:\n               "
+        + "\n               ".join(cycle))
+    return ["the rewritten engine can hang"]
 
 
 def pairs(xs):
