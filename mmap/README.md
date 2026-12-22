@@ -87,6 +87,7 @@ Errors, each with the instance and pins it is about:
   this link as a way out (as the crossbar's target side has). What is behind input pins of the top is not asked: it states that where it is;
 - `mmap_none` and a map on the same link;
 - a view whose other pins are not those of the component, that sees fewer address bits than the target, or that watches the result of logic;
+- an `mmap_axi_crossbar` with a parameter other than that of the crossbar it is wired to (each is compared, by name);
 - a map without a view, a view on a net no component uses, a route that no component could do, a valid pin left open.
 
 `local_maps` in `mmap/example/run.py` compares every link and region with the windows the simulation is held to, in both configurations.
@@ -100,7 +101,9 @@ Limits:
 - A net passed on by an `assign` or through a SystemVerilog interface is not followed: it counts as another link, or is not seen.
 - A decoder (`mmap_decode`) belongs to an interface only if it decodes the address on the pins directly, lowest bit first, inside the component
   that has them (see "The registers"). Any other decoder is listed with the net it decodes.
-- Whether the map is true is not checked here; the assertions do that, in simulation.
+- Whether the map is true is not checked here, only that a crossbar's map has the crossbar's parameters; the assertions do the rest, in simulation.
+- Parameters are compared, not what follows from them: windows typed out in the map, which the crossbar would place at the same addresses by
+  itself, are an error too. Give both the same parameters.
 
 ## The system
 
@@ -216,15 +219,17 @@ changed, only what is said about it. Every message must name the right instance,
 
 | Fault | Extraction (no simulation) | Simulation: assertion of the map, and computed map against probes |
 |---|---|---|
-| Window of RAM 1 half as long in the crossbar's map | silent | `xbar_map.s_port[i].*.out_port[1].a_port`, with the address |
-| The same window twice as long | silent | `xbar_map.s_port[i].*.a_left`, only when something goes to the part that is not there |
+| Window of RAM 1 half as long in the crossbar's map | `xbar_map: M_ADDR_WIDTH is ..., but ... in system.xbar` | `xbar_map.s_port[i].*.out_port[1].a_port`, with the address |
+| The same window twice as long | the same error | `xbar_map.s_port[i].*.a_left`, only when something goes to the part that is not there |
 | Crossbar's map with its two target ports swapped | silent | `a_port`, on every access that reaches a RAM |
 | RAM map with the index forgotten: both watch RAM 1 | `ram[0].mem.s_axi: no map ...` | not run |
 | Maps of the two equal RAMs swapped | **not caught** | not run: both maps say the same |
 | Deleted: reads of RAM 1, or the crossbar's whole map | each interface left without one is named | not run: a map that is gone cannot complain |
 | Decode error: software means to use a hole | `dead_ends()` in `reach.py`, if the initiator's `ANY` map is precise | `a_hole`, always; `a_mapped` of the initiator, if precise |
 
-- Extraction finds what is missing or connected to the wrong thing; only simulation finds what is untrue. In the three simulated map faults,
+- Extraction finds what is missing, connected to the wrong thing, or given other parameters than its crossbar; anything else that is untrue only
+  simulation finds. The check of the parameters came with "Moving a window"; before it, the first two faults were silent too. They are still
+  simulated, with that error set aside, because the assertions must find them on their own. In the three simulated map faults,
   the accesses that set off an assertion of their port are exactly those that end elsewhere than computed.
 - A window that is too long stays unnoticed until an access goes there. The probes do, because they try both sides of every computed edge.
 - The swapped twins do no harm (what each initiator reaches is computed right), but the map inside `ram[0]` then speaks for `ram[1]`.
@@ -235,7 +240,7 @@ changed, only what is said about it. Every message must name the right instance,
 
 ## Changes that move no address
 
-`python mmap/refactor/run.py` (about 15 s) edits a copy of the system and requires every map statement in it (regions, and map instances with
+`python mmap/refactor/run.py slices split missed` (about 15 s) edits a copy of the system and requires every map statement in it (regions, and map instances with
 their connections) to be there still, word for word. Then the computed map must equal the original's in every piece, and the same 448
 single accesses must end where computed.
 
@@ -255,3 +260,21 @@ reported, with the slice between. A slice that loses the top address bit is not 
 the slice's own assertion `a_same` in simulation.
 
 Limits: the slices are tried with single accesses, one at a time, not with bursts or overlapping traffic. The rule is for one link in, one link out. The edits are made by the script, as text; the results are in `rundir/mmap/refactor/*.sv`.
+
+## Moving a window
+
+`python mmap/refactor/run.py moved_window` moves RAM 1 from `0x40000` to `0x80000`, in the ways below:
+
+| Change | Before simulation | In simulation |
+|---|---|---|
+| By the parameter of `system` | no edit needed: crossbar and map take the same parameter, and the computed map moves | 448 accesses end where computed |
+| In the crossbar's instance only, its map left as it was | error: `xbar_map: M_BASE_ADDR is ..., but ... in system.xbar` | every access to the old or the new window is reported: `a_left` at the old, `a_port` at the new |
+| The same, then the map updated | no error; the computed map is that of the first row | not run |
+| By the parameter, while the initiators promise (`ANY`) to use the RAMs at their old addresses | `dead_ends()` names each initiator and direction, with the old range | not run |
+
+So a window cannot move away from its map unnoticed. Two things are not noticed, because no map is wrong:
+
+- With `ANY` over all 32 bits, as in `system.sv`, nothing is promised. Software that still uses the old address gets a decode error, and the
+  warning `a_hole`, when it runs. `dead_ends()` is a function to call; `extract.py` and `reach.py` do not fail because of it.
+- A promise names addresses, not the target expected there. If the two RAMs change places by the parameter, the computed map shows it, but the
+  promises still hold and no one complains. Only a comparison of the computed map with an earlier one would tell.

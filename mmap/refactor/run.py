@@ -1,11 +1,12 @@
-"""Changes to the system that move no address, and what they do to its maps.   python mmap/refactor/run.py [check ...]
+"""Changes to the system, and what they do to its maps.   python mmap/refactor/run.py [check ...]
 
-Each check edits a copy of system.sv, holds every map statement of the original to be there still, word for word, and compares what each
+The first two move no address. Each edits a copy of system.sv, holds every map statement of the original to be there still, word for word, and compares what each
 initiator reaches with the original: computed, and by single accesses in simulation, as `reach` in mmap/system/run.py does.
 
 - slices: a register slice in the DMA's link and one before each RAM. The slice brings its own map; the others stay where they are
 - split: the crossbar, the RAMs and their maps move into a module of their own
-- missed: what is still found in the design with slices: a slice without its map, a slice that changes an address, a deleted map"""
+- missed: what is still found in the design with slices: a slice without its map, a slice that changes an address, a deleted map
+- moved_window: RAM 1's window goes to another address: with its map, without its map, and past what the initiators promise to use"""
 import re
 import sys
 from pathlib import Path
@@ -17,7 +18,7 @@ import harness  # noqa: E402
 import run as original  # noqa: E402            mmap/system/run.py
 from extract import extract  # noqa: E402
 from harness import REPO, RTL, map_text, need  # noqa: E402
-from reach import reach  # noqa: E402
+from reach import dead_ends, reach  # noqa: E402
 
 OUT = original.OUT = REPO / "rundir/mmap/refactor"
 DMA = original.DMAS["original"][0]
@@ -140,5 +141,41 @@ def missed():
         f"      a slice that loses the top address bit: extraction silent, {len(wrong)} of {len(results)} accesses end elsewhere, each reported by the slice's own map"
 
 
+def moved_window():
+    windows = lambda s: {k: [(p.target, p.lo, p.hi) for p in v if p.target] for k, v in s.items()}      # noqa: E731
+    at = lambda *base: "64'h" + "_".join(f"{b:08x}" for b in reversed(base))        # noqa: E731    of RAM 0 and RAM 1
+    by_parameter = lambda *base: [f"M_BASE_ADDR={at(*base)}"]                       # noqa: E731
+    old, new = (0x10000, 0x40000), (0x10000, 0x80000)
+
+    # Moved by the parameter of the system: crossbar and map both take it.
+    system, _, text = original.compare("moved", by_parameter(*new))
+    was = windows(reach(extract([*DMA, *original.SYSTEM], "system")))
+    moved = {k: [(t, new[1] + lo - old[1], new[1] + hi - old[1]) if "ram[1]" in t else (t, lo, hi) for t, lo, hi in v] for k, v in was.items()}
+    need(windows(system) == moved != was, f"not where it should be, see {OUT}/moved.reach")
+    out = f"\n    by the system's parameter: no edit needed, the map takes the same parameter;\n      {text}"
+
+    # Moved in the crossbar's instance only: its map is stale until it is given the same.
+    given = ".M_BASE_ADDR(M_BASE_ADDR)"
+    xbar = original.XBAR_MAP.replace("mmap_axi_crossbar", "axi_crossbar").split("xbar_map")[0] + "xbar "
+    there = [(x, x.replace(given, f".M_BASE_ADDR({at(*new)})")) for x in (xbar, original.XBAR_MAP)]
+    told = f"system.xbar_map: M_BASE_ADDR is {old[1] << 32 | old[0]:#x}, but {new[1] << 32 | new[0]:#x} in system.xbar"
+    out += original.simulated("stale_map", there[0], lambda i, d, a: a >> 16 in (old[1] >> 16, new[1] >> 16),
+                              lambda a: "a_left" if a >> 16 == old[1] >> 16 else "a_port", told, by_parameter(*new))
+    ir = extract([*DMA, *original.planted("updated_map", *there)], "system")
+    need(not ir.errors and windows(reach(ir)) == moved, f"after the map is updated: {ir.errors}")
+    out += "\n      with the map updated: no error, and the same computed map as by the parameter"
+
+    # The initiators promise to use the RAMs where they were. The map is right, so this is all that can disagree.
+    files = original.planted("old_promise", original.PROMISE)
+    ends = lambda *base: [e.split(" -> ")[0] for e in dead_ends(reach(extract([*DMA, *files], "system", params=by_parameter(*base))))]     # noqa: E731
+    no_path = "system.dma.m_axi is meant to write 0x00010000..0x0001ffff"                               # so in the original too, see decode_error
+    lost = [f"system.{i}.m_axi is meant to {d} 0x00040000..0x0004ffff" for i in ("cpu", "dma") for d in ("read", "write")]
+    need(ends(*old) == [no_path] and sorted(ends(*new)) == sorted([no_path, *lost]), f"dead ends: {ends(*new)}")
+    out += f"\n    old_promise: before simulation: {lost[0]} -> nothing (and {len(lost) - 1} more)"
+    # A promise names addresses, not who is there. If the RAMs change places, only the DMA's missing path moves with them.
+    need(ends(*reversed(old)) == [no_path.replace("0x0001", "0x0004")], f"dead ends, RAMs exchanged: {ends(*reversed(old))}")
+    return out + "\n    two windows exchanged by the parameter: the map follows; the promises do NOT notice that another RAM is at the promised address"
+
+
 if __name__ == "__main__":
-    sys.exit(harness.main(OUT, [slices, split, missed], sys.argv[1:]))
+    sys.exit(harness.main(OUT, [slices, split, missed, moved_window], sys.argv[1:]))

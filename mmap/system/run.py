@@ -135,22 +135,27 @@ INITIATORS = ["system.cpu.m_axi", "system.dma.m_axi"]
 MESSAGE = r"%(Error|Warning).*?mmap probe\.dut\.(\S+)\.(a_\w+): (.*)"
 
 
-def probe(name, params=(), files=SYSTEM, below=""):
-    """below: where the crossbar and the RAMs are, if not in the top itself; names are given as if they were.
+def probe(name, params=(), files=SYSTEM, below="", told="", truth=None):
+    """told: the one error extraction must give; what the map says is then computed all the same. truth: the parameters with which the original
+    system does what this one really does, if not `params`. below: where the crossbar and the RAMs are, if not in the top itself; names are given as if they were.
     The computed map, and from simulation [(initiator, direction, address, (target, address inside), what the maps said meanwhile)]."""
-    system = reaches(extract([*DMAS["original"][0], *files], "system", params=params))
+    ir = extract([*DMAS["original"][0], *files], "system", params=params)
+    if told:
+        need(ir.errors == [told], f"{name}: extraction says {ir.errors}")
+        ir.errors.clear()
+    system = reaches(ir)
     bench = HERE / "probe.sv"
     if below:
         higher = lambda s: s and s.replace(f"system.{below}", "system.")        # noqa: E731
         system = {k: [replace(p, target=higher(p.target), by=higher(p.by)) for p in v] for k, v in system.items()}
         text, bench = re.sub(r"dut\.(ram|m_axi)", rf"dut.{below}\1", bench.read_text()), OUT / f"{name}.probe.sv"
         bench.write_text(text)
-    right = system if files is SYSTEM else reaches(extract([*DMAS["original"][0], *SYSTEM], "system", params=params))
+    right = system if files is SYSTEM else reaches(extract([*DMAS["original"][0], *SYSTEM], "system", params=params if truth is None else truth))
     (OUT / f"{name}.reach").write_text(dump(system) + "\n")
     need(set(system) == {(i, d) for i in INITIATORS for d in ("wr", "rd")}, f"initiators: {list(system)}")
     # The DMA copies: its other end is a word it can reach, by the map without planted faults. Were that one wrong, the probe would fail.
     other = {d: next(p.lo for p in right[INITIATORS[1], d] if p.target) + 0x840 for d in ("wr", "rd")}
-    probes = [(i, d, a) for i in range(2) for d in ("wr", "rd") for a in addresses(system)]
+    probes = [(i, d, a) for i in range(2) for d in ("wr", "rd") for a in sorted({*addresses(system), *addresses(right)})]
     need(not {a for _, _, a in probes} & set(other.values()), "a probe hits the other end of the copy")
     (OUT / f"{name}.probes").write_text("".join(f"{i} {int(d == 'wr')} {a:x} {other['rd' if d == 'wr' else 'wr']:x}\n" for i, d, a in probes))
     log = simulate(OUT / name, "probe", [*DMAS["original"][0], *files, str(bench)], *(f"-G{p}" for p in params),
@@ -250,10 +255,11 @@ def static(name, old, new, *want):
     return f"\n    {name}: extraction: {got[0]}" + (f" (and {len(got) - 1} more)" if got[1:] else "")
 
 
-def simulated(name, new, differ, label):
-    """Extraction is content, so simulation has to tell: exactly the accesses in `differ` end elsewhere than computed, and each of them sets off
-    the assertion `label` of the map of its own port and direction."""
-    system, results = probe(name, files=planted(name, (XBAR_MAP, new)))
+def simulated(name, edit, differ, label, told="", truth=None):
+    """What simulation tells, whether or not extraction has `told` already: exactly the accesses in `differ` end elsewhere than computed, and each of them sets off
+    the assertion `label` (or `label(address)`) of the map of its own port and direction."""
+    system, results = probe(name, files=planted(name, edit), told=told, truth=truth)
+    want = label if callable(label) else lambda a: label
     bad = wrong(system, results)
     need(bad and bad == [(i, d, a) for i, d, a, *_ in results if differ(i, d, a)], f"{name}: these end elsewhere: {[(i, d, hex(a)) for i, d, a in bad]}")
     first = None
@@ -261,24 +267,27 @@ def simulated(name, new, differ, label):
         port = f"system.xbar_map.s_port[{INITIATORS.index(i)}]."
         errors = [s for s in said if s[0] == "Error"]
         mine = [s for s in errors if s[1].startswith(port + d)]
-        need(bool(mine) == ((i, d, a) in bad) and (not mine or label in {s[2] for s in mine}), f"{name}: {i} {d} {a:#x}: {errors}")
+        need(bool(mine) == ((i, d, a) in bad) and (not mine or want(a) in {s[2] for s in mine}), f"{name}: {i} {d} {a:#x}: {errors}")
         # A copy has another half, to a RAM. The map can be wrong about that too.
         need(all(s in mine or i == INITIATORS[1] and s[1].startswith(port) for s in errors), f"{name}: named wrongly: {errors}")
-        first = first or next((s for s in mine if s[2] == label), None)
-    return f"\n    {name}: extraction silent; {len(bad)} of {len(results)} accesses end elsewhere than computed, each reported, first by\n" \
-        f"      {first[1]}.{label}: {first[3]}"
+        first = first or next((s for s in mine if s[2] == want(a)), None)
+    return f"\n    {name}: extraction: {told or 'silent'}\n      simulation: {len(bad)} of {len(results)} accesses end elsewhere than computed, each reported, first by\n" \
+        f"      {first[1]}.{first[2]}: {first[3]}"
 
 
 # The crossbar itself is never touched below: only what is said about it.
 def wrong_window():
     width = ".M_ADDR_WIDTH(M_ADDR_WIDTH)"
-    return simulated("window_too_small", XBAR_MAP.replace(width, ".M_ADDR_WIDTH({32'd15, 32'd16})"), lambda i, d, a: 0x48000 <= a < 0x50000, "a_port") \
-        + simulated("window_too_big", XBAR_MAP.replace(width, ".M_ADDR_WIDTH({32'd17, 32'd16})"), lambda i, d, a: 0x50000 <= a < 0x60000, "a_left")
+    said = "system.xbar_map: M_ADDR_WIDTH is {}, but 0x1000000010 in system.xbar"
+    return simulated("window_too_small", (XBAR_MAP, XBAR_MAP.replace(width, ".M_ADDR_WIDTH({32'd15, 32'd16})")),
+                     lambda i, d, a: 0x48000 <= a < 0x50000, "a_port", said.format("0xf00000010")) \
+        + simulated("window_too_big", (XBAR_MAP, XBAR_MAP.replace(width, ".M_ADDR_WIDTH({32'd17, 32'd16})")),
+                    lambda i, d, a: 0x50000 <= a < 0x60000, "a_left", said.format("0x1100000010"))
 
 
 def wrong_port():
     system = reaches(extract([*DMAS["original"][0], *SYSTEM], "system"))
-    out = simulated("ports_swapped", XBAR_MAP.replace("(.*)", f"(.*, {SWAPPED})"), lambda i, d, a: look(system[i, d], a)[0], "a_port")
+    out = simulated("ports_swapped", (XBAR_MAP, XBAR_MAP.replace("(.*)", f"(.*, {SWAPPED})")), lambda i, d, a: look(system[i, d], a)[0], "a_port")
     out += static("index_forgotten", RAM_MAP, re.sub(r"\[m\b", "[1", RAM_MAP),
                   *(("system.ram[0].mem.s_axi", f"no map and no mmap_none for {d}") for d in ("writes", "reads")))
     # Not a success: each RAM's map watches the other RAM. Both say the same, so nobody can tell, and what is computed is still right.
@@ -297,11 +306,15 @@ def deleted_map():
             ("s_axi", "no map and no mmap_none for {}"), ("m_axi", "nothing says which addresses its {} are meant to use"))))
 
 
+USES = (HERE / "system.sv").read_text().split("begin : uses\n")[1].split("\n  end\n")[0]
+# An edit: the initiators promise to use the two RAMs only, by their addresses.
+PROMISE = USES, USES.replace("[0:0] MAP = '{'{ANY, 64'h0, 7'd32, 8'd0}}", "[1:0] MAP = '{'{ANY, 64'h4_0000, 7'd16, 8'd0}, '{ANY, 64'h1_0000, 7'd16, 8'd0}}") \
+    .replace("mmap_watch #(1,", "mmap_watch #(2,")
+
+
 def decode_error():
-    """The initiators promise to use the two RAMs only. Nothing is wrong with a map, but the DMA has no way to write to RAM 0."""
-    block = (HERE / "system.sv").read_text().split("begin : uses\n")[1].split("\n  end\n")[0]
-    two = block.replace("[0:0] MAP = '{'{ANY, 64'h0, 7'd32, 8'd0}}", "[1:0] MAP = '{'{ANY, 64'h4_0000, 7'd16, 8'd0}, '{ANY, 64'h1_0000, 7'd16, 8'd0}}")
-    files = planted("decode_error", (block, two.replace("mmap_watch #(1,", "mmap_watch #(2,")))
+    """Both initiators keep to the RAMs. Nothing is wrong with a map, but the DMA has no way to write to RAM 0."""
+    files = planted("decode_error", PROMISE)
     system, results = probe("decode_error", files=files)
     ends = dead_ends(system)
     need(ends == ["system.dma.m_axi is meant to write 0x00010000..0x0001ffff -> nothing: not in system.xbar_map.s_port[1].wr"], f"dead ends: {ends}")

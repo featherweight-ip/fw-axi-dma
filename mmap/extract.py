@@ -202,7 +202,7 @@ class Extractor:
         self.watched = {}       # bits of an access -> (link, address bits), from the views
         self.view_out = {}      # view -> {wr, rd: link}
         self.pins_of = {}       # link -> [(end or view, {signal: bits})], to compare what a view sees with what a component has
-        self.boxes, self.found = set(), []
+        self.boxes, self.found = {}, []         # boxes: the crossbar maps, {path: instance}
         self.walk(top, True)
         kinds = {"views": [], "maps": [], "parts": []}
         for inst, is_top in self.found:
@@ -216,6 +216,7 @@ class Extractor:
             self.view(inst)
         for inst, _ in kinds["maps"]:
             self.map(inst)
+        self.crossbars()
         self.complete()
 
     def error(self, text):
@@ -226,7 +227,7 @@ class Extractor:
         self.nets.add(inst)
         path = inst.hierarchicalPath
         if inst.definition.name == "mmap_axi_crossbar":
-            self.boxes.add(path)
+            self.boxes[path] = inst
         at = len(self.found)
         self.found.append((inst, is_top))
         for m in instances(inst.body):
@@ -369,6 +370,19 @@ class Extractor:
             m.through = both.pop()
         else:
             self.error(f"{m.inst}: no single component is on its input and all its outputs")
+
+    def crossbars(self):
+        """The map of a crossbar takes the crossbar's own parameters. Where they differ, the map describes another crossbar."""
+        values = lambda inst: {p.name: int(p.value.value) for p in inst.body.parameters if p.kind == SK.Parameter and not p.isLocalParam}   # noqa: E731
+        parts = {i.hierarchicalPath: i for i, _ in self.found}
+        for path, box in self.boxes.items():
+            for through in sorted({m.through for m in self.ir.maps.values() if m.through and m.inst.startswith(path + ".")}):
+                real = values(parts[through])
+                for name, said in values(box).items():
+                    if name not in real:
+                        self.error(f"{path}: {through} has no parameter {name} to compare with")
+                    elif said != real[name]:
+                        self.error(f"{path}: {name} is {said:#x}, but {real[name]:#x} in {through}")
 
     def complete(self):
         """Every end of a link must be spoken for, or the link have mmap_none. For a target, by a map with more than ANY in it. For an
