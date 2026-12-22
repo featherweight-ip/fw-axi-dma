@@ -17,6 +17,7 @@ What this does not say:
   good as the file it came from. (Loads are checked to have room, and an item read while `has` is low is junk, different
   in each copy.)
 - anything about a transfer cut off by a reset: Before may have sent the owed items by then, and After not."""
+import dataclasses as dc
 import json
 import re
 import subprocess
@@ -26,8 +27,9 @@ from pathlib import Path
 import pyslang
 
 from check import FAILED, PROVED, UNKNOWN, Proof
-from load import top_instance
+from load import load, top_instance
 from match import closing, find, lex
+from skeleton import Unsupported, kind, port_call, walk
 
 SK = pyslang.ast.SymbolKind
 STUB = """interface rv_if #(type T = logic, int unsigned BUF = 1, bit PUT_TASK = 1, bit GET_TASK = 1)
@@ -98,6 +100,56 @@ def setter(text, flag):
     t = lex(text)
     i = next(i for i in range(len(t) - 2) if [x.text for x in t[i:i + 3]] == ["begin", ":", ms[0].action])
     return ms[0].action, sorted(set(calls(text[t[i].start:t[closing(t, i) - 1].end], "load")))
+
+
+def conjuncts(x):
+    """The terms of an `&&` guard."""
+    if kind(x) == "ExprBool" and x.op.name == "And":
+        return [t for v in x.values for t in conjuncts(v)]
+    return conjuncts(x.lhs) + conjuncts(x.rhs) if kind(x) == "ExprBin" and x.op.name == "And" else [x]
+
+
+@dc.dataclass
+class Use:
+    """What one action touches, from the IR (wires are already replaced by what drives them). A register that is read inside
+    a function without being an argument is not seen: the proof still judges that."""
+    guard: list         # the conjuncts of its guard
+    names: set          # registers it reads or writes
+    writes: set
+    blind: list         # channels it loads without testing their room
+
+
+def uses(design, text):
+    """{action: Use} of the file `text` in place of design.path. Raises Unsupported or SystemExit if it cannot be read."""
+    comps, _ = load(design.files, design.top, design.defines, {design.path.name: lambda _t: text})
+    blk = next(c for c in comps.values() if c.name == design.path.stem).proc_blocks[0]
+    if blk.name != "actions":
+        raise Unsupported(f"{design.path.name} is not made of guarded actions")
+    state = {s.target.name for s in blk.body if kind(s) == "StmtAnnAssign"}
+    refs = lambda x: {y.name for y in walk(x) if kind(y) == "ExprRefLocal"} & state
+
+    def blind(x, room):
+        """Channels loaded in x outside every `if` that names their room. Whether the test is enough is for the proof."""
+        if isinstance(x, (list, tuple)):
+            return [c for y in x for c in blind(y, room)]
+        if not dc.is_dataclass(x):
+            return []
+        if kind(x) in ("StmtIf", "StmtIfClause"):
+            has = {c[0] for c in map(port_call, walk(x.test)) if c and c[1] == "room"}
+            return blind(x.body, room | has) + blind(getattr(x, "orelse", []), room)
+        c = port_call(x)
+        return ([c[0]] if c and c[1] == "load" and c[0] not in room else []) \
+            + [n for f in dc.fields(x) for n in blind(getattr(x, f.name), room)]
+
+    def target(x):      # the register under x.field, x[i], x[a:b]
+        while kind(x) != "ExprRefLocal" and hasattr(x, "value"):
+            x = x.value
+        return refs(x)
+    return {s.pragmas["fw_action"]: Use(
+        conjuncts(s.test), refs(s),
+        {n for a in walk(s) if kind(a) in ("StmtAssign", "StmtAugAssign")
+         for t in (a.targets if kind(a) == "StmtAssign" else [a.target]) for n in target(t)},
+        sorted(set(blind(s, set())))) for s in blk.body if kind(s) == "StmtIf"}
 
 
 def yosys(script, cwd):

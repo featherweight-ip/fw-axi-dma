@@ -167,20 +167,41 @@ def test_overlap_accepted_and_gives_the_g_form(overlap, tmp_path, args):
     assert code(new.read_text()) == code(RD.read_text())
 
 
-@pytest.mark.parametrize("edit, why", [
-    ([("left == 0 && cmd_done", "left == 0")], "counterexample"),               # finish does not wait for the command
-    ([("tag: d.tag", "tag: addr[7:0]")], "items on cmd"),                       # the command reads what start writes
-    ([("run  <= 1'b1;", "run  <= 1'b1; cmd_done <= 1'b0;")], "items on cmd"),   # start clears the flag
-    ([("!cmd_done && cmd.room", "!cmd_done")], "loaded without room"),
-], ids=["finish", "payload", "flag", "room"])
-def test_unsafe_overlap_gets_a_counterexample(overlap, edit, why):
+UNSAFE = {      # edit, the reason in words, what the proof says without it
+    "finish": ([("left == 0 && cmd_done", "left == 0")],
+               "finish clears cmd_done, but its guard does not have cmd_done", "counterexample"),
+    "payload": ([("tag: d.tag", "tag: addr[7:0]")], "start writes addr, which issue_cmd uses", "items on cmd"),
+    "guard": ([("!cmd_done && cmd.room", "!cmd_done && !run && cmd.room")], "start writes run, which issue_cmd uses",
+              "what is owed can still be done"),
+    "flag": ([("run  <= 1'b1;", "run  <= 1'b1; cmd_done <= 1'b0;")],
+             "start clears cmd_done, but its guard does not have cmd_done", "items on cmd"),
+    "writes": ([("cmd_done <= 1'b1;", "cmd_done <= 1'b1; left <= '0;")], "issue_cmd also writes left", "counterexample"),
+    "room": ([("!cmd_done && cmd.room", "!cmd_done")], "issue_cmd loads cmd without testing cmd.room", "loaded without room"),
+    "later room": ([("left != 0 && ar.room", "left != 0")], "issue_ar loads ar without testing ar.room",
+                   "items on ar: not the same number"),     # it also runs in the clock meant for issue_cmd alone
+}
+
+
+@pytest.mark.parametrize("edit, why, broken", UNSAFE.values(), ids=UNSAFE)
+def test_unsafe_overlap_gets_a_reason_and_a_counterexample(overlap, tmp_path, edit, why, broken):
+    from stream import prove_overlap
     rc, out = overlap(edit=edit)
-    assert rc == 1 and "proof failed" in out and why in out
+    assert rc == 1 and why in out and "proof  " not in out
+    d = check.Design(tmp_path / BEFORE.name, {})        # the proof refuses it too, without the conditions
+    p = prove_overlap(d, d.text, d.text.replace("!run && cmd_done", "!run"), "cmd_done")
+    assert p.status == check.FAILED and broken in p.detail
+
+
+def test_conditions_do_not_refuse_what_cannot_go_wrong(overlap):
+    rc, out = overlap(edit=[("left != 0 && ar.room", "left != 0 && (left == 0 || ar.room)")])   # room tested when it matters
+    assert rc == 0 and "ACCEPTED" in out
+    rc, out = overlap(edit=[("!cmd_done && cmd.room", "!cmd_done && !run && cmd.room"), ("tag: d.tag", "tag: addr[7:0]")])
+    assert rc == 1 and "start writes addr, which" in out and "issue_ar writes" not in out        # it needs run: never together
 
 
 def test_finish_may_not_stop_waiting(overlap):
     rc, out = overlap(at="finish")
-    assert rc == 1 and "proof failed" in out and "counterexample" in out
+    assert rc == 1 and "finish clears cmd_done, but its guard does not have cmd_done" in out
 
 
 def test_overlap_that_changes_an_item_gets_a_counterexample():
