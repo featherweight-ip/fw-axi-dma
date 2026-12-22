@@ -1,6 +1,7 @@
 # Memory map as part of the design
 
-Work in progress: the address map of a system, written as instanced modules, so that it reaches the IR with the behaviour.
+The address map of a system, written as instanced modules, so that it reaches the IR with the behaviour. Results on one page:
+[`docs/memory-map.md`](../docs/memory-map.md).
 
 ## The form of a map
 
