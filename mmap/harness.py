@@ -1,4 +1,5 @@
 """What the checks under mmap/ share: the file lists, and running a tool with its output kept in a log."""
+import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -20,6 +21,11 @@ def sh(log, *cmd):
 def need(ok, text):
     if not ok:
         raise RuntimeError(text)
+
+
+def map_text(sv):
+    """The statements in SystemVerilog text that make up its maps: the regions, and the instances of map modules with their connections."""
+    return re.findall(r"^ *((?:localparam region_t|mmap_\w+ (?:#|\w+ \())[^;]*;)", sv, re.M)
 
 
 def simulate(out, top, files, *flags, run=()):

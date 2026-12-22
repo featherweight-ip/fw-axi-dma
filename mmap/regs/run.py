@@ -3,6 +3,7 @@
 - block: software's view of the registers as extract.py reads it from the design, against the answer to one write and one read of
   every word; and what each register does (tb_block.sv)
 - moved: one register is moved by editing the map and nothing else; decoder and extracted map follow together
+- split: the decoder moves into a module of its own, its map word for word the same; nothing else changes
 - untied: a decoder that is not fed from the port's address does not count as the port's map, and the port is named
 - lifts: the front end takes the block's behaviour, `dma_regs_core`, as guarded actions
 - interrupt: can irq still be high after the clearing write is answered? Proved on the lifted model (irq.py), agreed by simulation (tb_irq.sv),
@@ -19,7 +20,7 @@ sys.path.insert(0, str(HERE.parent))
 import harness  # noqa: E402
 import irq  # noqa: E402
 from extract import extract  # noqa: E402
-from harness import LIB, REPO, RTL, VENDOR, need, sh, simulate  # noqa: E402
+from harness import LIB, REPO, RTL, VENDOR, map_text, need, sh, simulate  # noqa: E402
 from reach import dump, look, reach  # noqa: E402
 
 OUT = REPO / "rundir/mmap/regs"
@@ -68,6 +69,24 @@ def moved():
     want = dict(w=WRITES - {0x10} | {0x40}, r=READS - {0x10} | {0x40})
     every_word("moved", edited("moved", STATUS, STATUS.replace("h10", "h40")), want)
     return "STATUS moved to 0x40 in the map alone: answers and extracted map both follow"
+
+
+def split():
+    text = (HERE / "dma_regs.sv").read_text()
+    maps = text[text.index("  localparam region_t [4:0] READS"):text.index("  rv_if #(.T(sel_t)")]
+    regions, decoders = maps.split("  sel_t aw_sel, ar_sel;\n")
+    module = "module dma_regs_decode import mmap_pkg::*, dma_regs_pkg::*; #(parameter int ADDR_WIDTH = 12)\n" \
+        f"  (input logic [ADDR_WIDTH-1:0] s_axil_awaddr, s_axil_araddr, output sel_t aw_sel, ar_sel);\n{regions}{decoders}endmodule\n\n"
+    files = edited("split", maps, "  sel_t aw_sel, ar_sel;\n  dma_regs_decode #(ADDR_WIDTH) decode (.*);\n\n")
+    file = Path(files[-1])
+    file.write_text(file.read_text().replace("// The pins. Addresses", module + "// The pins. Addresses"))
+    need(len(map_text(text)) == 4 and map_text(text) == map_text(file.read_text()), "the map statements differ")
+    log = every_word("split", files, dict(w=WRITES, r=READS), "+behaviour")
+    need("BEHAVED" in log, "the behaviour was not tested")
+    reached = [{k: [(p.lo, p.hi, p.target, p.at, p.kind) for p in v] for k, v in reach(extract([*SYSTEM[:-3], f, *SYSTEM[-2:]], "regs_system")).items()}
+               for f in (SYSTEM[-3], files[-1])]
+    need(reached[0] == reached[1], "the system map differs")
+    return "decoder in a module of its own: map text, computed system map and all answers unchanged"
 
 
 def untied():
@@ -199,4 +218,4 @@ def synthesis():
 
 
 if __name__ == "__main__":
-    sys.exit(harness.main(OUT, [block, moved, untied, lifts, interrupt, system, synthesis], sys.argv[1:]))
+    sys.exit(harness.main(OUT, [block, moved, split, untied, lifts, interrupt, system, synthesis], sys.argv[1:]))

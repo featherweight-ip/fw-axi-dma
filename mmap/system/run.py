@@ -135,9 +135,16 @@ INITIATORS = ["system.cpu.m_axi", "system.dma.m_axi"]
 MESSAGE = r"%(Error|Warning).*?mmap probe\.dut\.(\S+)\.(a_\w+): (.*)"
 
 
-def probe(name, params=(), files=SYSTEM):
-    """The computed map, and from simulation [(initiator, direction, address, (target, address inside), what the maps said meanwhile)]."""
+def probe(name, params=(), files=SYSTEM, below=""):
+    """below: where the crossbar and the RAMs are, if not in the top itself; names are given as if they were.
+    The computed map, and from simulation [(initiator, direction, address, (target, address inside), what the maps said meanwhile)]."""
     system = reaches(extract([*DMAS["original"][0], *files], "system", params=params))
+    bench = HERE / "probe.sv"
+    if below:
+        higher = lambda s: s and s.replace(f"system.{below}", "system.")        # noqa: E731
+        system = {k: [replace(p, target=higher(p.target), by=higher(p.by)) for p in v] for k, v in system.items()}
+        text, bench = re.sub(r"dut\.(ram|m_axi)", rf"dut.{below}\1", bench.read_text()), OUT / f"{name}.probe.sv"
+        bench.write_text(text)
     right = system if files is SYSTEM else reaches(extract([*DMAS["original"][0], *SYSTEM], "system", params=params))
     (OUT / f"{name}.reach").write_text(dump(system) + "\n")
     need(set(system) == {(i, d) for i in INITIATORS for d in ("wr", "rd")}, f"initiators: {list(system)}")
@@ -146,7 +153,7 @@ def probe(name, params=(), files=SYSTEM):
     probes = [(i, d, a) for i in range(2) for d in ("wr", "rd") for a in addresses(system)]
     need(not {a for _, _, a in probes} & set(other.values()), "a probe hits the other end of the copy")
     (OUT / f"{name}.probes").write_text("".join(f"{i} {int(d == 'wr')} {a:x} {other['rd' if d == 'wr' else 'wr']:x}\n" for i, d, a in probes))
-    log = simulate(OUT / name, "probe", [*DMAS["original"][0], *files, str(HERE / "probe.sv")], *(f"-G{p}" for p in params),
+    log = simulate(OUT / name, "probe", [*DMAS["original"][0], *files, str(bench)], *(f"-G{p}" for p in params),
                    run=[f"+probes={OUT / name}.probes"])
     ram, at = look(right[INITIATORS[1], "rd"], other["rd"])
     source = 0xa5000000 | int(ram[len("system.ram[")]) << 16 | at        # what the DMA should find there, see `place` in probe.sv
@@ -156,7 +163,7 @@ def probe(name, params=(), files=SYSTEM):
         if "mmap " in line:
             m = re.search(MESSAGE, line)
             need(m, f"a message from elsewhere: {line}")
-            said.append((m[1], f"system.{m[2]}", m[3], m[4]))
+            said.append((m[1], f"system.{m[2].removeprefix(below)}", m[3], m[4]))
         if not line.startswith("PROBE"):
             continue
         f = re.fullmatch(r"PROBE (\d) (\d) (\w+) answers (\d+) resp (\d) data (\w+) seen (\d+) (\d+) status (\S+) (\S+) changed(.*)", line)
@@ -187,8 +194,8 @@ def wrong(system, results):
     return [(i, d, a) for i, d, a, got, _ in results if look(system[i, d], a) != got]
 
 
-def compare(name, params):
-    system, results = probe(name, params)
+def compare(name, params=(), **where):
+    system, results = probe(name, params, **where)
     for i, d, a, (target, _), said in results:      # a decode error is reported at the initiator's port, with its address, and nothing else is
         want = [] if target else [("Warning", f"system.xbar_map.s_port[{INITIATORS.index(i)}].{d}", "a_hole", f"access at {a:016x}")]
         need(len(said) == len(want) and all(s[:3] == w[:3] and s[3].startswith(w[3]) for s, w in zip(said, want)), f"{i} {d} {a:#x}: {said}")

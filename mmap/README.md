@@ -40,6 +40,7 @@ ports, the unmodified `axi_crossbar` and two RAMs; `mmap/example/decode.sv` show
 | `mmap_none` | the explicit "none": this interface never carries an access |
 | `mmap_route` | passive route: an access leaves through the port the map names, address unchanged |
 | `mmap_axi_crossbar` | the map of an `axi_crossbar`, from the same parameters and connections: nothing is typed twice |
+| `mmap_axi_through` | the map of a component that hands on every access unchanged, such as a register slice; no addresses to give |
 | `mmap_rules` | inside every map: misaligned or overlapping regions stop elaboration |
 
 An initiator whose addresses software decides (a DMA) gets a map with one region of kind `ANY`, not `mmap_none`.
@@ -231,3 +232,26 @@ changed, only what is said about it. Every message must name the right instance,
   refused probes and for no other.
 - With `ANY` over 32 bits, as in `system.sv`, nothing is promised, so `dead_ends()` lists every hole. In `decode_error` the initiators promise to
   use only the two RAMs. Exactly one contradiction is left, found without simulation: the DMA is meant to write RAM 0 and has no path to it.
+
+## Changes that move no address
+
+`python mmap/refactor/run.py` (about 15 s) edits a copy of the system and requires every map statement in it (regions, and map instances with
+their connections) to be there still, word for word. Then the computed map must equal the original's in every piece, and the same 448
+single accesses must end where computed.
+
+| Change | Existing maps | New by hand |
+|---|---|---|
+| a register slice in the DMA's link and one before each RAM (verilog-axi's `axi_register`) | none edited | one line, `mmap_axi_through`, in the slice's wrapper `axi_slice.sv`: once, for all uses |
+| crossbar, RAMs and their maps moved into a module of their own | none edited, text moved | nothing |
+| the decoder of `dma_regs` moved into a module of its own (`split` in `mmap/regs/run.py`) | none edited, text moved | nothing |
+
+The slice needed a new reading rule in the tool, not only a new module. A slice cuts a link in two, and a map wired beside the component stays with
+the nets that kept their name: the DMA's `uses` map ends up behind its slice, a RAM's map before its slice. Read link by link, that is an
+error. So now: if all traffic of a link goes on, unchanged, to one other link that nothing else feeds, a map on either link counts for both
+(`passes()` in `extract.py`). The slice's own map makes that claim, and its assertions check it in simulation.
+
+What is still found (`missed`): a slice without its map is an error that names the slice, the DMA and the RAMs; a missing map of the DMA or of a RAM is still
+reported, with the slice between. A slice that loses the top address bit is not seen by extraction, but each address it changes sets off
+the slice's own assertion `a_same` in simulation.
+
+Limits: the slices are tried with single accesses, one at a time, not with bursts or overlapping traffic. The rule is for one link in, one link out. The edits are made by the script, as text; the results are in `rundir/mmap/refactor/*.sv`.

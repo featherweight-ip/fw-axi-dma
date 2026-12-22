@@ -29,12 +29,16 @@ def ends(link, role):
     return " and ".join(f"{e.inst}.{e.pins}" for e in link.ends if e.role == role)
 
 
-def walk(ir, net, lo, hi, at, path=()):
-    """The pieces of lo..hi (the initiator's addresses), where lo has become the address `at` on link `net`."""
+def walk(ir, net, lo, hi, at, path=(), said=()):
+    """The pieces of lo..hi (the initiator's addresses), where lo has become the address `at` on link `net`. said: maps on links before a
+    register slice, which hold behind it too."""
     if net in path:
         raise ValueError(f"a loop: {' -> '.join((*path, net))}")
     path = (*path, net)
-    here = [m for m in map(ir.maps.get, ir.links[net].maps) if m.form != "watch" or any(r.kind != "ANY" for r in m.regions)]
+    here = [m for m in map(ir.maps.get, ir.links[net].maps) if m.form != "watch" or any(r.kind != "ANY" for r in m.regions)] + list(said)
+    slice_map, said = ir.passes().get(net), ()
+    if slice_map:                                               # first through the slice, then see what the other maps say
+        here, said = [slice_map], [m for m in here if m is not slice_map]
     if len(here) != 1:
         raise ValueError(f"{net}: {len(here)} maps say what is behind it, one is needed")
     m, size = here[0], 1 << here[0].bits
@@ -51,7 +55,7 @@ def walk(ir, net, lo, hi, at, path=()):
                 yield Piece(lo, first - 1, None, at, m.inst, path=path)
             at += first - lo
             if r.kind == "ROUTE":
-                yield from walk(ir, m.outs[r.port], first, last, at, path)      # a translating route would change `at` here
+                yield from walk(ir, m.outs[r.port], first, last, at, path, said)      # a translating route would change `at` here
             else:
                 yield Piece(first, last, ends(ir.links[net], "target") or m.inst, at, m.inst, r.kind, path)
             at, lo = at + last + 1 - first, last + 1
@@ -76,8 +80,9 @@ def reach(ir):
     for net, link in ir.links.items():
         if net in inner or link.tied_off:
             continue
-        pieces = list(walk(ir, net, 0, (1 << max(e.bits for e in link.ends if e.role == "initiator")) - 1, 0))
-        for m in map(ir.maps.get, link.maps):
+        bits = max(e.bits for e in link.ends if e.role == "initiator")
+        pieces = list(walk(ir, net, 0, (1 << bits) - 1, 0))
+        for m in (ir.maps[m] for n in ir.chain(net, bits) for m in ir.links[n].maps):
             if m.regions and all(r.kind == "ANY" for r in m.regions):       # several such maps: all of them must allow it
                 pieces = [replace(q, meant=q.meant and p.meant) for p in pieces for q in narrow(p, m.regions)]
         out[ends(link, "initiator"), link.dir] = pieces

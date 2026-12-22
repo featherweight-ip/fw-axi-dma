@@ -108,3 +108,25 @@ module mmap_axi_crossbar import mmap_pkg::*; #(
       .answer(s_axi_rvalid[s] && s_axi_rready[s] && s_axi_rlast[s]));
   end
 endmodule
+
+// The map of a component that hands on every access unchanged, such as a register slice: all addresses go in at s_axi and out at m_axi.
+module mmap_axi_through import mmap_pkg::*; #(parameter int ADDR_WIDTH = 32)
+  (input logic clk, rst,
+   input logic s_axi_awvalid, s_axi_awready, s_axi_arvalid, s_axi_arready, m_axi_awvalid, m_axi_awready, m_axi_arvalid, m_axi_arready,
+   input logic [ADDR_WIDTH-1:0] s_axi_awaddr, s_axi_araddr, m_axi_awaddr, m_axi_araddr,
+   input logic [7:0] s_axi_awlen, s_axi_arlen, m_axi_awlen, m_axi_arlen,
+   input logic [2:0] s_axi_awsize, s_axi_arsize, m_axi_awsize, m_axi_arsize,
+   input logic [1:0] s_axi_awburst, s_axi_arburst, m_axi_awburst, m_axi_arburst,
+   input logic s_axi_bvalid, s_axi_bready, s_axi_rvalid, s_axi_rready, s_axi_rlast);
+
+  localparam region_t [0:0] MAP = '{'{ROUTE, 64'h0, 7'(ADDR_WIDTH), 8'd0}};
+  access_t s_wr, s_rd, m_wr, m_rd;
+  mmap_axi_view #(ADDR_WIDTH) s_view (.clk, .rst, .wr(s_wr), .rd(s_rd),
+    .awvalid(s_axi_awvalid), .awready(s_axi_awready), .awaddr(s_axi_awaddr), .awlen(s_axi_awlen), .awsize(s_axi_awsize), .awburst(s_axi_awburst),
+    .arvalid(s_axi_arvalid), .arready(s_axi_arready), .araddr(s_axi_araddr), .arlen(s_axi_arlen), .arsize(s_axi_arsize), .arburst(s_axi_arburst));
+  mmap_axi_view #(ADDR_WIDTH) m_view (.clk, .rst, .wr(m_wr), .rd(m_rd),
+    .awvalid(m_axi_awvalid), .awready(m_axi_awready), .awaddr(m_axi_awaddr), .awlen(m_axi_awlen), .awsize(m_axi_awsize), .awburst(m_axi_awburst),
+    .arvalid(m_axi_arvalid), .arready(m_axi_arready), .araddr(m_axi_araddr), .arlen(m_axi_arlen), .arsize(m_axi_arsize), .arburst(m_axi_arburst));
+  mmap_route #(1, MAP) wr (.clk, .rst, .in(s_wr), .out(m_wr), .answer(s_axi_bvalid && s_axi_bready));
+  mmap_route #(1, MAP) rd (.clk, .rst, .in(s_rd), .out(m_rd), .answer(s_axi_rvalid && s_axi_rready && s_axi_rlast));
+endmodule

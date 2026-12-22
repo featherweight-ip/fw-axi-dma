@@ -21,7 +21,7 @@ from regions import regions  # noqa: E402
 
 SK, EK = ast.SymbolKind, ast.ExpressionKind
 FORMS = {"mmap_watch": "watch", "mmap_none": "none", "mmap_route": "route", "mmap_decode": "decode"}
-LIBRARY = {*FORMS, "mmap_axi_view", "mmap_axi_crossbar", "mmap_rules"}
+LIBRARY = {*FORMS, "mmap_axi_view", "mmap_axi_crossbar", "mmap_axi_through", "mmap_rules"}
 
 
 # ---- the IR
@@ -78,6 +78,23 @@ class LocalMaps:
     links: dict[str, Link] = field(default_factory=dict)
     maps: dict[str, LocalMap] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+
+    def passes(self):
+        """{link: its route} where all of a link's traffic goes on, unchanged, to one other link that nothing else leads to: a register
+        slice. Both links carry the same accesses, so a map on either is true of both."""
+        routes = [m for m in self.maps.values() if m.form == "route" and m.link]
+        fed = [net for m in routes for net in m.outs]
+        return {m.link: m for m in routes if len(m.outs) == 1 and [(r.kind, r.base, r.size) for r in m.regions] == [("ROUTE", 0, m.bits)]
+                and fed.count(m.outs[0]) == 1 and [r.link for r in routes].count(m.link) == 1}
+
+    def chain(self, net, bits=0):
+        """The link and those its traffic is passed on to, as long as `bits` address bits get through."""
+        out, passes = [], self.passes()
+        while net not in out:
+            out.append(net)
+            if net in passes and passes[net].bits >= bits:
+                net = passes[net].outs[0]
+        return out
 
     def dump(self):
         out = []
@@ -355,24 +372,33 @@ class Extractor:
 
     def complete(self):
         """Every end of a link must be spoken for, or the link have mmap_none. For a target, by a map with more than ANY in it. For an
-        initiator, by a map of only ANY (what it is meant to use), or by a route it is the way out of. Outside initiators are not asked."""
+        initiator, by a map of only ANY (what it is meant to use), or by a route it is the way out of. Outside initiators are not asked.
+        If a register slice cuts the link in two, the target's map may be before the slice and the initiator's behind it."""
+        passes = self.ir.passes()
+        before = {m.outs[0]: net for net, m in passes.items()}
+        only_any = lambda m: m.regions and all(r.kind == "ANY" for r in m.regions)      # noqa: E731
         maps = self.ir.maps
         routed = {(net, m.through) for m in maps.values() if m.form == "route" for net in m.outs}
         for link in self.ir.links.values():
             if link.tied_off:
                 continue
-            here = [maps[m] for m in link.maps]
+            here, net = [maps[m] for m in link.maps], link.net
+            for _ in before:                                            # no more steps than there are slices, even in a loop
+                net = before.get(net)
+                here += [maps[m] for m in self.ir.links[net].maps if maps[m] is not passes[net]] if net else []
+            behind = lambda bits: [maps[m] for n in self.ir.chain(link.net, bits) for m in self.ir.links[n].maps]     # noqa: E731
             what = "writes" if link.dir == "wr" else "reads"
-            none = any(m.form == "none" for m in here)
-            meant = [m for m in here if m.regions and all(r.kind == "ANY" for r in m.regions)]
+            none = any(m.form == "none" for m in here + behind(0))
+            meant = [m for m in here if only_any(m)]
             targets = [e for e in link.ends if e.role == "target"]
             if link.ends and not none and len(meant) == len(here) and (targets or not here):
                 self.error(f"{' and '.join(f'{e.inst}.{e.pins}' for e in targets or link.ends)}: no map and no mmap_none for {what} ({link.net})")
             for e in link.ends:
-                if e.role == "initiator" and not (e.outside or none or meant or (link.net, e.inst) in routed):
+                if e.role == "initiator" and not (e.outside or none or any(map(only_any, behind(e.bits))) or (link.net, e.inst) in routed):
                     self.error(f"{e.inst}.{e.pins}: nothing says which addresses its {what} are meant to use ({link.net})")
-            if len(here) > 1 and none:
-                self.error(f"{link.net}: has mmap_none and also a map: {', '.join(link.maps)}")
+            both = [m for m in here if m is not passes.get(link.net)]
+            if len(both) > 1 and any(m.form == "none" for m in both):
+                self.error(f"{link.net}: has mmap_none and also a map: {', '.join(m.inst for m in both)}")
 
 
 def extract(files, top, defines=(), params=(), edit=None):
