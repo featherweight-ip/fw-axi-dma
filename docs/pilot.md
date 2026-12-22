@@ -13,13 +13,17 @@ modules with nothing about them typed in, but it has not made any engine clearly
 | `carry_select` | splits a long address adder | **12-13% shorter period** at 64 bits; 3-5% at 32 bits | 5-6% at 64 bits; at 32 bits 5% on the write engine, within the noise on the read engine |
 | `overlap` | two steps that ran in turn run together | read: one cycle for a lone descriptor, no period or area gain. Write: nothing over the plain G-form engine | read: period slightly worse at 64 bits (synthesis; not placed). Write: area and period not measured |
 
+Four entries on the data channels, not two, win back most of what random stalls still cost, at a high price in area: see
+[More depth](#more-depth-4-and-8-entries).
+
 A second entry on the *command* channel (`cmd_a`) buys nothing measured and costs 15-20% of the read engine's area
 (synthesis). The rule is the same; where it is applied decides. No tool chose the place: a person did.
 
 ## After placement
 
 Period and area with placement, clock tree, repair and estimated wires, in sky130hd. Each figure is the median of 10 runs (5 synthesis
-recipes, 2 densities). "32" and "64" are both the address and the data width. "Original" is the `verilog-axi` engine.
+recipes, 2 densities). "32" and "64" are both the address and the data width. "Deeper data
+buffers" means two entries here. "Original" is the `verilog-axi` engine.
 
 | engine | | original | plain G-form | `carry_select` | deeper data buffers | both |
 |---|---|---|---|---|---|---|
@@ -48,9 +52,9 @@ independent ones.
 **Against the original**
 
 - *Speed: about equal.* A long read takes the same cycles, within 0.5%. The write engine with both rules has a shorter period (8% at 32 bits,
-  14% at 64). The read engine's is shorter in 9 of 10 runs, which by the rule above does not count. With random stalls ours still
-  needs 1.11 times the cycles; times the period, that is 0.95 to 1.06 of the original's time. This last figure is an
-  estimate, because the bench does not separate reads from writes.
+  14% at 64). The read engine's is shorter in 9 of 10 runs, which by the rule above does not count. With random stalls ours, with
+  two entries, still needs 1.11 times the cycles; times the period, that is 0.95 to 1.06 of the original's time. This last figure is an
+  estimate, because the bench does not separate reads from writes. More entries close most of that gap in cycles (next section).
 - *Area: do not quote "3 to 4 times smaller".* The original's 32-entry FIFOs, built from flops here, hold 85-90% of its
   flops. Cut to 2 entries (synthesis only, not simulated) it is 2% larger to 16% smaller than our plain engines, and smaller than ours
   with both rules. On an FPGA its FIFOs are cheap memory, so the difference would shrink there too.
@@ -59,6 +63,29 @@ independent ones.
 
 **Limits.** One corner (typical, 25C, 1.8V), no power, no signal integrity. Wires are estimated from global routing; two plain engines were routed
 in full to check that, and agreed within 0.03 ns.
+
+## More depth: 4 and 8 entries
+
+Our engines lost time to random stalls, and the guess was that their buffers were too shallow. They were. The same `buffer` rule was applied
+with more entries, on both data channels of each engine or on only one. The other channel then keeps two.
+
+| entries on the data channels | cycles, times the original's: mean (range) | lost time won back | area over plain, 32 bits: read / write | area over plain, 64 bits: read / write |
+|---|---|---|---|---|
+| 2 | 1.106 (1.085-1.116) | - | +26% / +26% | +37% / +36% |
+| 4 on one, 2 on the other | 1.038 (1.022-1.045) | 64% | +40% / +40% | +56% / +56% |
+| 4 | 1.012 (1.006-1.018) | 89% | +63% / +59% | +84% / +82% |
+| 8 | 0.985 (0.975-1.006) | all | +130% / +126% | +178% / +174% |
+
+- *Cycles:* 36 runs per row (4 configurations, 3 seeds, 3 memory behaviours, 16-bit addresses). All give the original's traces, and
+  the hang check is as expected at one configuration. Eight entries are slower than the original in 3 of 36 runs.
+- *One deep channel:* the row shows the cheaper choice for each engine: the memory side, `r` for reads and `w` for writes. Which side is deep
+  hardly matters for cycles (1.038 to 1.043 for the three pairings tried), but the stream side costs 5 to 9 points more area.
+- *Period:* no clear cost. *Without stalls* the read engine takes the same cycles with 2, 4 or 8 entries.
+- *Why it costs so much:* every entry is built from flops. In the 32-bit read engine one more entry on both channels takes 89 flops and
+  about 3340 um2. The flops are about half of that; the rest is the logic that writes, holds and reads them.
+
+**Limits.** Synthesis only, not placed, so do not compare these areas with the placed table above. Without `carry_select`. One
+stall rate (30% at random on each side); long stalls would need more depth.
 
 ## What was proved
 
@@ -130,22 +157,29 @@ between them, **but both "before" files were made by hand for the pilot.** It ne
 in the current model has one. Its use would be on designs first written step by step. Making the write engine pass also meant
 extending the proof and the hang check. Those changes are general, but a third module may need more.
 
-## Recommendation: keep the three rules as tools, do not build a rewrite system yet
+## Recommendation: keep the three rules as tools, and stop the pilot here
 
-The last stage asked if the harder kind of rewrite carries over to a second module with nothing typed in. It does. But the
-measured gains all come from the two simpler rules, so there is no case yet for a system that searches for and schedules rewrites. For
-use today: the plain engine for smallest area, `carry_select` for clock period at 64 bits, or `carry_select` with
-deeper data buffers for about half the time per 4 KB read.
+The pilot's question is answered. The measured gains all come from the two simpler rules, so there is no case yet for a system that
+searches for and schedules rewrites. For use today:
 
-If the work goes on, aim where cycles are still lost: random stalls, where our best engines need 1.11 times the original's.
+| if you want | use |
+|---|---|
+| smallest area | the plain engine |
+| a shorter clock period at 64 bits | `carry_select` |
+| about half the time per 4 KB read | `carry_select` with two entries on the data channels |
+| most of the stall losses back too | four entries on the memory-side data channel, two on the other |
+| cycles within about 1% of the original's under stalls | four entries on both |
 
-1. **Recommended: measure what more depth buys.** `buffer` already accepts 4 and 8 entries on the read data channel, so this needs
-   no new rule: apply, bench, and measure area at 4 and 8 entries on the data channels. Go on to a rule that
-   stores deep buffers in latches or a RAM, to save area, only if depth recovers at least half of the 11%. *Main risk:* depth may not
-   be the cause. It is a guess, from the original's 32-entry FIFOs.
-2. **Alternative: try `overlap` on a design first written step by step**, where it has something to gain. *Main risk:* it
-   needs a new subject, and the proof may need more work for it.
-3. **Or stop here.** The three rules, the bench and the hang check stand by themselves.
+The last two were not tried together with `carry_select`, and not placed.
+
+1. **Recommended: stop here.** The three rules, the bench and the hang check stand by themselves.
+2. **A rule that stores deep buffers in latches or a RAM.** The condition set for this beforehand, that depth recovers at least half of the
+   11%, is met. But the saving may be small: in this library a latch is only a quarter smaller than a flop (15.0 against
+   20.0 um2), and flops are about half of an entry, so the swap by itself saves about 13% of an entry. Leaving out the hold logic
+   would save more; that is not estimated. So build one buffer by hand and measure it before writing a rule. *Main risk:* the
+   measurement flow here has only been used with flops.
+3. **Try `overlap` on a design first written step by step**, where it has something to gain. This would tell the most about the method.
+   *Main risk:* it needs a new subject, and the proof may need more work for it.
 
 ## Check it yourself
 
@@ -157,6 +191,8 @@ python rules/check.py rules/overlap rules/overlap/example/wr_eng.sv --at beat   
 checks/hang/run.sh                                                     # 13 cases with known verdicts
 python checks/ppa/run.py --aw 32 --dw 32                               # area, period, cycles; also --aw 64 --dw 64
 python checks/ppa/run.py --rule both                                   # the two rules together
+python checks/ppa/run.py --rule depth                                  # 4 and 8 entries on both data channels; also --aw 64 --dw 64
+python checks/ppa/run.py --rule one                                    # 4 entries on one of them, 2 on the other
 
 # placement: 2 to 8 minutes per engine group, uses all cores, so one at a time; add --aw 64 --dw 64 for 64 bits
 python checks/ppa/place.py rd rd_cs rd_data2 rd_both -v                # the same with wr
@@ -169,5 +205,7 @@ python rules/check.py rules/buffer model/gform/wr_eng_top.sv --at axis --set BUF
 python rules/check.py rules/buffer rundir/rw/data1/wr_eng_top.sv --at w --set BUF=2 -o rundir/rw/data2/wr_eng_top.sv
 python bench/run.py --with rundir/rw/data2/rd_eng_top.sv rundir/rw/data2/wr_eng_top.sv [--strict]
 ```
+
+For more depth, use `BUF=4` or `BUF=8` in the four `rules/check.py` commands (a power of two), and the same bench command.
 
 Rule format and limits: [rules/README.md](../rules/README.md). Hang check: [checks/hang/README.md](../checks/hang/README.md).

@@ -67,7 +67,7 @@ def rewrite(rule, src, out, defs, *opts):
 DESIGNS = {"rd": ("rd", ()), "rd_cs": ("rd", ("carry",)), "rd_seq": ("rd", ("seq",)), "rd_ov": ("rd", ("overlap",)),
            "rd_buf2": ("rd", ("buffer",)), "rd_data2": ("rd", ("data2",)), "rd_both": ("rd", ("carry", "data2")),
            "wr": ("wr", ()), "wr_cs": ("wr", ("carry",)), "wr_data2": ("wr", ("data2",)), "wr_both": ("wr", ("carry", "data2")),
-           **{f"{s}_data{n}": (s, (f"data{n}",)) for s in ("rd", "wr") for n in (4, 8)},  # deeper still
+           **{f"{s}_data{n}": (s, (f"data{n}",)) for s in ("rd", "wr") for n in (4, 8, 42, 24)},  # deeper still
            "rd_orig": ("rd", ("orig",)), "wr_orig": ("wr", ("orig",))}  # the original engines, from verilog-axi
 ORIG = Path(__file__).resolve().parent / "orig"
 DATA = {"rd": ("r", "axis"), "wr": ("axis", "w")}
@@ -91,12 +91,13 @@ def make(ex, names, defs, base):
             return rewrite("overlap", before, out / before.name, defs, "--at", "start")
         if kind == "buffer":
             return rewrite("buffer", top, out / top.name, defs, "--at", "cmd_a", *buf)
-        # data<N>: N entries on the channels the data goes through: the buffer rule twice, the second time on its own result
-        buf, half = ("--set", f"BUF={kind[4:]}"), base / f"{kind}_1"
+        # data<N>: N entries on the channels the data goes through; data<NM>: N on the first, M on the second. The buffer rule
+        # twice, the second time on its own result
+        half = base / f"{kind}_1"
         half.mkdir(exist_ok=True)
         first, second = DATA[side]
-        mid = rewrite("buffer", top, half / top.name, defs, "--at", first, *buf)
-        return rewrite("buffer", mid, out / top.name, defs, "--at", second, *buf)
+        mid = rewrite("buffer", top, half / top.name, defs, "--at", first, "--set", f"BUF={kind[4]}")
+        return rewrite("buffer", mid, out / top.name, defs, "--at", second, "--set", f"BUF={kind[-1]}")
 
     need = dict.fromkeys((DESIGNS[n][0], k) for n in names for k in DESIGNS[n][1])
     done = {x: ex.submit(made, *x) for x in need}
@@ -178,8 +179,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--aw", type=int, default=32)
     p.add_argument("--dw", type=int, default=32)
-    p.add_argument("--rule", choices=("carry_select", "overlap", "buffer", "both", "depth"),
-                   help="this rule only; both: carry_select with two entries on the data channels; depth: 4 and 8 entries there")
+    p.add_argument("--rule", choices=("carry_select", "overlap", "buffer", "both", "depth", "one"),
+                   help="this rule only; both: carry_select with two entries on the data channels; depth: 4 and 8 entries there; "
+                        "one: 4 entries on one of them, 2 on the other")
     p.add_argument("-v", action="store_true")
     a = p.parse_args()
     defs, base = [f"AW={a.aw}", f"DW={a.dw}"], OUT / f"a{a.aw}d{a.dw}"
@@ -188,8 +190,9 @@ def main():
                         ("buffer cmd_a 1>2", "rd", "rd_buf2"), ("buffer r, axis 1>2", "rd", "rd_data2"),
                         ("buffer axis, w 1>2", "wr", "wr_data2"),
                         ("both read", "rd", "rd_both"), ("both write", "wr", "wr_both"),
-                        *((f"depth {s} 1>{n}", s, f"{s}_data{n}") for s in ("rd", "wr") for n in (4, 8)))
-            if (x[0].startswith(a.rule) if a.rule else not x[0].startswith("depth"))]
+                        *((f"depth {s} 1>{n}", s, f"{s}_data{n}") for s in ("rd", "wr") for n in (4, 8)),
+                        *((f"one {DATA[s][i]}=4, {DATA[s][1 - i]}=2", s, f"{s}_data{n}") for s in ("rd", "wr") for i, n in enumerate((42, 24))))
+            if (x[0].startswith(a.rule) if a.rule else not x[0].startswith(("depth", "one")))]
     with ThreadPoolExecutor(2) as ex:
         designs = make(ex, dict.fromkeys(n for row in rows for n in row[1:]), defs, base)
         jobs = {}
