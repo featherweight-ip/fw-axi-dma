@@ -79,11 +79,66 @@ def test_new_wait_must_be_claimed(run, claim, rc):
     assert got == rc and "CHANGED: a.issue_cmd" in out and "ar.room" in out
 
 
-def test_carry_select_waits_for_its_bound(capsys):
-    for f in (RD, WR):
-        assert check.main([str(HERE / "carry_select"), str(f), "-D", "AW=32"]) == 1
-        out = capsys.readouterr().out
-        assert "proof       proved" in out and "REFUSED     condition undecided: $b < 2^13" in out
+@pytest.fixture
+def carry(tmp_path, capsys):
+    """carry_select on an engine module, after replacing some of its text."""
+    def go(file, *args, edit=()):
+        if edit:
+            for f in file.parent.glob(file.name[:3] + "*.sv"):
+                (tmp_path / f.name).write_text(f.read_text())
+            text = file.read_text()
+            for old, new in edit:
+                assert text.count(old) == 1
+                text = text.replace(old, new)
+            (tmp_path / file.name).write_text(text)
+            file = tmp_path / file.name
+        rc = check.main([str(HERE / "carry_select"), str(file), *args])
+        return rc, capsys.readouterr().out
+    return go
+
+
+@pytest.mark.parametrize("file", [RD, WR], ids=["read", "write"])
+@pytest.mark.parametrize("aw", [32, 64])
+@pytest.mark.parametrize("dw", [32, 64])
+@pytest.mark.parametrize("unal", [(), ("-D", "UNAL=1")], ids=["aligned", "unaligned"])
+def test_carry_select_accepted(carry, file, aw, dw, unal):
+    rc, out = carry(file, "-D", f"AW={aw}", "-D", f"DW={dw}", *unal)
+    assert rc == 0 and "holds: $b < 2^13" in out and "proved, yosys sat, from any state" in out and "ACCEPTED" in out
+
+
+@pytest.mark.parametrize("file", [RD, WR], ids=["read", "write"])
+def test_operand_too_large_gets_a_counterexample(carry, file):
+    # a burst is up to 16 beats of 4 bytes, so 64 needs K = 7
+    rc, out = carry(file, "-D", "AW=32", "-D", "DW=32", "--set", "K=6", "S=3")
+    assert rc == 1 and "counterexample: $b = 0x40, from addr = 0x" in out and "left = 0x" in out
+    assert "REFUSED     condition fails: $b < 2^6" in out
+    assert carry(file, "-D", "AW=32", "-D", "DW=32", "--set", "K=7", "S=3")[0] == 0
+
+
+def test_bound_comes_from_the_source(carry):
+    # without the two limits in burst_of, a burst is as long as the transfer
+    rc, out = carry(RD, "-D", "AW=32", edit=[("if (left < b) b = left;", "b = left;"), ("if (to_4k < b) b = to_4k;", "")])
+    assert rc == 1 and "REFUSED     condition fails: $b < 2^13" in out
+
+
+def test_bound_can_come_from_the_guard(carry):
+    edit = [("b = burst_of(addr, left);", "b = left;")]
+    assert carry(RD, "-D", "AW=32", edit=edit)[0] == 1
+    # refused all the same: this guard makes the engine hang, and the extraction sees it
+    rc, out = carry(RD, "-D", "AW=32", edit=[*edit, ("run && left != 0 &&", "run && left != 0 && left < 100 &&")])
+    assert rc == 1 and "holds: $b < 2^13" in out and "REFUSED     the effect on waits" in out
+
+
+@pytest.mark.parametrize("guard", ["run && !run &&", "run && left < 5 && left > 6 &&"], ids=["constant", "solver"])
+def test_bound_where_nothing_arrives_proves_nothing(carry, guard):
+    rc, out = carry(RD, "-D", "AW=32", edit=[("run && left != 0 &&", guard)])
+    assert rc == 1 and "the match is never reached" in out and "condition undecided: $b < 2^13" in out
+
+
+def test_operand_that_is_wider_in_place_is_refused(carry):
+    # 13 bits of sum here, but W'((...)) in after.sv would keep only 12
+    rc, out = carry(RD, "-D", "AW=32", edit=[("addr + AW'(b);", "addr + (addr[11:0] + b[11:0]);")])
+    assert rc == 1 and "12 bits by itself, 32 bits here" in out
 
 
 def test_never_writes_into_the_reference(run):

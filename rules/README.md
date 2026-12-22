@@ -33,7 +33,10 @@ def prove(site): return Proof(status, what, detail)
 1. **Match.** On text, not on a syntax tree. An operand never takes in an operator, so too few matches are possible
    (`a * b + c` is not `$a + $b`), and each match is printed.
 2. **Conditions.** Each must hold. "Not decided" refuses the rule, as a failure does. A condition nobody checked must say
-   `declared=True`, and is printed again under "assumed".
+   `declared=True`, and is printed again under "assumed". `prove_at(site, "($b >> $K) == 0")` decides a fact about the
+   operands from the source: it asserts it just before the match in the module's own text, and yosys checks the whole
+   engine from any register state. A match that cannot be reached proves nothing. The checker adds one condition itself:
+   an operand in `(...)` must have the same width by itself as in its place, or the rewrite could cut a carry.
 3. **Proof.** Only `proved` counts; `bounded` and `unknown` refuse. `prove_comb` puts `before.sv` and `after.sv`
    themselves into one circuit, with every operand an arbitrary value of its real width, and asks yosys for a
    difference. So the proof is about the text that gets pasted in, not a model of it. It also checks that the assumption
@@ -47,6 +50,9 @@ def prove(site): return Proof(status, what, detail)
 
 - A verdict holds for the printed configuration (widths, buffers) only.
 - `EFFECT` that names a change is compared as "changed or not"; the words are for the reader.
+- `prove_at` looks at one cycle, from any state. A fact that needs history (an invariant) is refused, and the
+  counterexample may start in a state the engine never reaches; the checker says so.
+- An operand written `$x:any` does not get the width check on `(...)`.
 - `prove_comb` covers rewrites inside one cycle. A rewrite that moves work between cycles needs a proof per channel (same
   items, same order), which does not exist yet.
 - The matcher, slang, yosys and z3 are trusted.
@@ -55,4 +61,4 @@ def prove(site): return Proof(status, what, detail)
 
 | rule | state |
 |---|---|
-| `carry_select` | matches and is proved for a small operand; refused on both engines until that bound is proved from the source |
+| `carry_select` | accepted on both engines with K=13, S=6: AW and DW 32 and 64, aligned and unaligned. Refused with K=6 at DW=32: a burst can be 64 bytes |

@@ -6,6 +6,7 @@ Exit: 0 every match accepted, 1 a match refused, 2 no match. README.md has the f
 import argparse
 import dataclasses as dc
 import importlib.util
+import itertools
 import re
 import subprocess
 import sys
@@ -51,6 +52,7 @@ class Site:
     before: str
     after: str
     widths: dict            # name -> (bits, signed) for each $x that is an expression
+    design: object = None   # the Design it was found in
 
 
 def prove_comb(site, out, inputs, assume="1"):
@@ -91,6 +93,99 @@ endmodule
     return Proof(UNKNOWN, what, (log + r.stderr)[-400:])
 
 
+# The registers go before async2sync, which samples each assertion through a flop of its own: those become wires. @see is
+# the flop that only shows a value. A constant x becomes free too: sat would read it as 0.
+AT_YS = """read_slang -DFORMAL -DRV_IF_NO_ASSERT {defines} {files} --top {top}
+prep -flatten; memory; dffunmap
+select -set see w:*{see}* %ci2 t:$dff %i
+select -set regs t:$*ff t:$*ffe t:$*ffsr t:$*ffsre t:$*ffce t:$*latch t:$*latchsr
+delete @regs @see %d
+setundef -undriven -anyseq; delete t:$anyseq
+async2sync; chformal -lower; setattr -unset init w:*
+log KEPT
+select -assert-min 1 t:$assert */*{reach} %i
+log BOTH
+select -assert-min 1 t:$assert */*{bound} %i
+select -set see w:*{see}* %ci2 t:$dff %i
+design -save shown
+delete @see
+techmap -map wire.v
+opt_clean -purge
+design -save free
+delete t:$assert */*{reach} %d
+log REACH
+sat -prove-asserts
+design -load free
+delete t:$assert */*{bound} %d
+log BOUND
+sat -prove-asserts
+design -load shown
+delete t:$assert */*{bound} %d
+techmap -map wire.v
+log SHOWN
+sat -prove-asserts -show-public
+"""
+WIRE_V = r"""module \$dff (CLK, D, Q);
+parameter WIDTH = 0; parameter CLK_POLARITY = 0;
+input CLK; input [WIDTH-1:0] D; output [WIDTH-1:0] Q; assign Q = D;
+endmodule
+"""
+
+
+def prove_at(site, cond):
+    """`cond`, a condition over the $x, holds whenever the design reaches the match. It is asserted just before the match in
+    the module's own text, and yosys reads the whole engine. Every register, buffer and pin is free: one step from any
+    state, so there is no depth and no invariant, and a counterexample may start in a state the engine never reaches."""
+    d, m = site.design, site.match
+    names = [n for n in m.bind if re.search(rf"\${n}\b", cond)]
+    see, now, bound, reach = (fill(f"$new.{x}", {}, avoid=d.text) for x in ("see", "now", "at_bound", "at_reach"))
+    what = f"{fill(cond, {**site.params, **{n: '$' + n for n in names}})} whenever {m.action or 'the match'} is reached"
+    vec = {n: f"bit [{site.widths[n][0] - 1}:0]" for n in names}
+    pre = [f"(* keep *) static {v} {see}_{n};" for n, v in vec.items()] \
+        + [f"automatic {v} {now}_{n} = {m.bind[n]};" for n, v in vec.items()] \
+        + [f"{see}_{n} <= {now}_{n};" for n in names] \
+        + [f"{bound}: assert ({fill(cond, {**site.params, **{n: f'{now}_{n}' for n in names}})}); {reach}: assert (0);"]
+    try:
+        text = d.with_before(m, " ".join(pre))
+    except Unsupported as e:
+        return Proof(UNKNOWN, what, str(e))
+    with tempfile.TemporaryDirectory() as t:
+        for f in d.files:
+            (Path(t) / f.name).write_text(text if f.name == d.path.name else f.read_text())
+        (Path(t) / "wire.v").write_text(WIRE_V)
+        (Path(t) / "at.ys").write_text(AT_YS.format(
+            defines=" ".join(f"-D{k}={v}" for k, v in d.defines.items()), files=" ".join(f.name for f in d.files),
+            top=d.top, see=see + "_", bound=bound, reach=reach))
+        try:
+            r = subprocess.run(["yosys", "-Q", "-s", "at.ys"], cwd=t, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            return Proof(UNKNOWN, what, "yosys: no answer in 300 s")
+    log, part = re.split(r"^(KEPT|BOTH|REACH|BOUND|SHOWN)\n", r.stdout, flags=re.M), {}
+    part.update(zip(log[1::2], log[2::2]))
+    never = Proof(UNKNOWN, what, "the match is never reached, so this would prove nothing")
+    if list(part) == ["KEPT"]:              # yosys found the guard constant, and dropped the assertion
+        return never
+    if r.returncode or "SHOWN" not in part:
+        return Proof(UNKNOWN, what, "yosys stopped: " + (r.stdout + r.stderr)[-400:])
+    if "model found: FAIL" not in part["REACH"]:
+        return never
+    if "no model found: SUCCESS" in part["BOUND"]:
+        return Proof(PROVED, what, "yosys sat, from any state")
+    if "model found: FAIL" not in part["BOUND"]:
+        return Proof(UNKNOWN, what, part["BOUND"][-400:])
+    val = {n: int(v, 2) for n, v in re.findall(r"^\s*\\(\S+)\s+\S+\s+\S+\s+([01]+)\s*$", part["SHOWN"], re.M)}
+    got, inst = [], ""
+    for n in names:
+        for w in val:
+            if w.endswith(f".{see}_{n}"):
+                inst = w.split(".")[0]
+                got.append(f"${n} = 0x{val[w]:x}")
+    near = dict.fromkeys(re.findall(r"[A-Za-z_]\w*", d.text[d.text.rfind(f": {m.action}", 0, m.start):m.end]))
+    state = [f"{x} = 0x{val[f'{inst}.{x}']:x}" for x in near if f"{inst}.{x}" in val]
+    return Proof(FAILED, what, f"counterexample: {', '.join(got)}, from {', '.join(state) or 'some state'}; "
+                 "nobody checked that the engine reaches this state")
+
+
 # ---------------------------------------------------------------- the design
 
 class Widths(dict):
@@ -109,6 +204,28 @@ class Design:
         self.files = [model / "rv_if.sv", model / f"{self.top}_types_pkg.sv"] \
             + sorted(self.path.parent.glob(f"{side}_*.sv"))
         self.text = self.path.read_text()
+
+    def with_before(self, m, stmts):
+        """The file with statements put just before a match, in one block with it."""
+        if not re.search(r"(;|\bend)$", m.text):
+            raise Unsupported("the match is not a whole statement")
+        return f"{self.text[:m.start]}begin {stmts} {m.text} end{self.text[m.end:]}"
+
+    def alone(self, m, names):
+        """{name: bits} of each $x read by itself. In place, `(p + q)` grows to the width around it; in a cast it does not."""
+        v = fill("$new.alone", {}, avoid=self.text)
+        text = self.with_before(m, " ".join(f"automatic bit [$bits({m.bind[n]})-1:0] {v}_{n};" for n in names))
+        c, got = pyslang.ast.Compilation(), {}
+        head = "".join(f"`define {k} {x}\n" for k, x in self.defines.items())
+        for f in self.files:
+            c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(
+                head + (text if f.name == self.path.name else f.read_text()), f.name))
+
+        def visit(n):
+            if isinstance(n, pyslang.ast.VariableSymbol) and n.name.startswith(v + "_"):
+                got[n.name[len(v) + 1:]] = n.type.bitWidth
+        top_instance(c, self.top).body.visit(visit)
+        return got
 
     def types(self, span, wanted):
         """{name: (bits, signed)} of the wanted expressions inside `span` of the file, from slang."""
@@ -161,17 +278,32 @@ def load_rule(folder):
     return rule
 
 
+def whole_operands(site):
+    """An operand in (...) must have the same width by itself, or after.sv could cut a carry that before.sv keeps."""
+    names = [n for n, t in site.match.bind.items() if t.startswith("(") and f"${n}:any" not in site.before]
+    if names:
+        try:
+            alone = site.design.alone(site.match, names)
+        except Unsupported:
+            alone = {}
+        for n in names:
+            w = site.widths[n][0]
+            yield Cond(f"${n} means the same outside this expression", None if n not in alone else alone[n] == w,
+                       f"{alone[n]} bits by itself, {w} bits here" if n in alone else "its width by itself is not known")
+
+
 def check(rule, design, m, params, say=print):
     """Check one match. Returns the rewritten file text, or None if refused."""
     say(f"\n== {rule.name} at {design.path.name}:{m.line}, action {m.action}\n   matched     {' '.join(m.text.split())}")
     for n, v in m.bind.items():
         say(f"               ${n} = {' '.join(v.split())}")
     bad, assumed = [], list(getattr(rule, "ASSUMES", []))
-    site = Site(m, params, {**m.bind, **params}, rule.before, rule.after, design.types((m.start, m.end), m.bind))
+    site = Site(m, params, {**m.bind, **params}, rule.before, rule.after, design.types((m.start, m.end), m.bind),
+                design)
     if hasattr(rule, "bind"):
         site.bind.update(rule.bind(site))
 
-    for c in rule.conditions(site):
+    for c in itertools.chain(whole_operands(site), rule.conditions(site)):
         mark = {True: "holds", False: "FAILS", None: "UNDECIDED"}[c.ok]
         say(f"   condition   {mark}: {c.text}" + (f" ({c.why})" if c.why else ""))
         if c.declared:
