@@ -13,6 +13,7 @@ G-form: from z3, one action at a time (facts() below). Anything not modelled (it
 inside comparisons) is an arbitrary value, so more behaviours than the module has, never fewer."""
 import dataclasses as dc
 import itertools
+import re
 import subprocess
 
 W = 64
@@ -38,7 +39,8 @@ class Skeleton:
     preds: dict
     facts: list
     overlap: set = dc.field(default_factory=set)    # pairs of sites that can be enabled together
-    diff: object = None                             # overlap only: diff(index) -> {port: {site: (lo, hi)} or None}
+    diff: object = None                             # overlap only: diff(index, ports) -> {port: {site: (lo, hi)} or None};
+                                                    # index: a port, or "<action>()"
     known: dict = dc.field(default_factory=dict)    # index -> diff(index)
 
 
@@ -139,6 +141,27 @@ class Smt:
         if r not in ("sat", "unsat"):
             raise Unsupported(f"z3: {r}")
         return r == "sat"
+
+    def broken(self, decls, asserts, exprs):
+        """The exprs that are false in one state that the asserts allow and where some are; none if they always hold."""
+        self.queries += 1
+        n = [f"broken!{i}" for i in range(len(exprs))]
+        self.p.stdin.write("(push)\n" + "".join(f"(declare-const |{v}| {s})\n" for v, s in decls.items())
+                           + "".join(f"(define-fun {v} () Bool {e})\n" for v, e in zip(n, exprs))
+                           + "".join(f"(assert {a})\n" for a in asserts)
+                           + f"(assert (not (and true {' '.join(n)})))\n(check-sat)\n")
+        self.p.stdin.flush()
+        r, bad = self.p.stdout.readline().strip(), []
+        if r == "sat":
+            self.p.stdin.write(f"(get-value ({' '.join(n)}))\n(echo \"end\")\n")
+            self.p.stdin.flush()
+            t = "".join(iter(self.p.stdout.readline, "end\n"))
+            val = dict(re.findall(r"\((broken!\d+) (true|false)\)", t))
+            bad = [e for v, e in zip(n, exprs) if val.get(v) == "false"]
+        if r not in ("sat", "unsat") or (r == "sat" and not bad):
+            raise Unsupported(f"z3: {r}")
+        self.p.stdin.write("(pop)\n")
+        return bad
 
 
 def b2v(b):
@@ -416,9 +439,10 @@ def g_skeleton(blk):
         pairs = {frozenset((s.name, u.name)) for a, b in together for s in sites for u in sites
                  if meta[s.name][0] is a and meta[u.name][0] is b}
         facts.append(f"{z.queries} solver queries")
+        flags = [v for v in one if any(f"|{v}|" in a.guard for ab in together for a in ab)]
         return Skeleton("G", sites, preds, facts, pairs,
-                        lambda index: differences(z, index, ports, one, lit, acts, sites, meta, base, rng, init, inv,
-                                                  step, nxt))
+                        lambda index, only=ports: differences(z, index, state, only, flags, one, lit, acts, sites, meta,
+                                                              base, rng, init, inv, step, nxt))
 
     # order: b can come next after a
     def later(b, cond):  # b's site is what the module does next, over the next state, with its own fresh values
@@ -524,36 +548,48 @@ def waits_end(z, acts, sites, meta, preds, allv, ctx, en):
                 raise Unsupported(f"{a.name} can be disabled with nothing enabled that leads to it")
 
 
-def differences(z, index, ports, one, lit, acts, sites, meta, base, rng, init, inv, step, nxt):
-    """For each port, the range of (items moved - items moved on `index`) after each site; None if not bounded by 2."""
-    out = {}
-    for p in ports:
-        val = f"(bvadd (bvsub |{p}.n| |{index}.n|) (_ bv8 8))"        # 8 = no difference
+def differences(z, index, state, ports, flags, one, lit, acts, sites, meta, base, rng, init, inv, step, nxt):
+    """For each port, the range of (items moved - items moved on `index`) after each site; None if not bounded by 2.
+    The range is found by induction, from bounds that hold in every state or while one condition on the registers holds;
+    if that is not enough, while two of `flags` have given values: the one-bit registers that the guards of overlapping
+    actions read (a done bit each, say).
+    An index "<action>()" counts how often that action fired."""
+    if index.endswith("()"):
+        n = f"{index}.n"
+        state[n], base[n], init = W, sort(n), init + [f"(= |{n}| (_ bv0 8))"]
+        for a in acts:
+            a.decls[n] = sort(n)
+            a.next[n] = f"(bvadd |{n}| (_ bv{int(index == a.name + '()')} 8))"
+    both = [f"(and {lit(v, x)} {lit(u, y)})" for v, u in itertools.combinations(flags, 2)
+            for x in (0, 1) for y in (0, 1)]
+    both = [c for c in both if z.sat(base, rng + inv + [c])]
+    conds = ["true"] + [lit(v, x) for v in one for x in (0, 1)]
+
+    def bounds(val, conds):
         rel = [f"(bvule {val} (_ bv{8 + c} 8))" for c in range(-2, 3)] \
             + [f"(bvuge {val} (_ bv{8 + c} 8))" for c in range(-2, 3)]
-        cand = [f"(=> {c} {r})" for r in rel for c in ["true"] + [lit(v, x) for v in one for x in (0, 1)]]
-        cand = [c for c in cand if not z.sat(base, rng + init + [f"(not {c})"])]
-        while cand:
-            bad = set()
+        cand = [f"(=> {c} {r})" for r in rel for c in conds]
+        while bad := z.broken(base, rng + init, cand):
+            cand = [c for c in cand if c not in bad]
+        before = None
+        while before != cand:       # until every action keeps all that is left
+            before = cand
             for a in acts:
                 d, t = step(a)
-                left = [c for c in cand if c not in bad]
-                if left and z.sat(d, t + inv + cand + ["(not (and " + " ".join(nxt(a, c) for c in left) + "))"]):
-                    bad |= {c for c in left if z.sat(d, t + inv + cand + [f"(not {nxt(a, c)})"])}
-            if not bad:
-                break
-            cand = [c for c in cand if c not in bad]
-        rng_ = {}
+                while bad := z.broken(d, t + inv + cand, [nxt(a, c) for c in cand]):
+                    cand = [c for c in cand if nxt(a, c) not in bad]
+        out = {}
         for s in sites:
             a, ca = meta[s.name]
             d, t = step(a)
             hit = [c for c in range(-4, 5) if z.sat(d, t + inv + cand + ca + [f"(= {nxt(a, val)} (_ bv{8 + c} 8))"])]
             if not hit or hit[0] < -2 or hit[-1] > 2:
-                rng_ = None
-                break
-            rng_[s.name] = (hit[0], hit[-1])
-        out[p] = rng_
-    return out
+                return None
+            out[s.name] = (hit[0], hit[-1])
+        return out
+
+    val = lambda p: f"(bvadd (bvsub |{p}.n| |{index}.n|) (_ bv8 8))"        # 8 = no difference
+    return {p: bounds(val(p), conds) or bounds(val(p), conds + both) for p in ports}
 
 
 def skeleton(comp):

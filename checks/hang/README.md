@@ -63,6 +63,9 @@ rd_data's command    is the command offered
    - a disabled action always has an enabled one behind it, so a stuck module is stuck on a channel the graph follows.
 4. **Transactions.** Each module counts transactions by one of its channels: AW for writes, the descriptor or command for
    reads. One item per transaction is derived, not assumed (by path, or with counters in z3 for overlapping actions).
+   If W beats may go before their AW, the AW count does not say which transaction a beat is in. Then the check looks for an
+   action that never overlaps another and after which each AW, and each item to another module, is the first of its kind,
+   and counts that action (`opener`; `plan` in the overlapped write engine). With none, the module is refused.
 5. **Graph.** Events ("AW item taken", "beat done") with an edge for each wait. An edge carries a **lag** of two parts: how
    many transactions back it looks, then how many items back inside the transaction. A wait from a once-per-transaction
    event to a repeated one may be for any item, also a later one.
@@ -92,6 +95,8 @@ Declared, all about the environment: AXI's dependency rules (`axi_depends.yaml`)
   engine that loops for ever without moving an item.
 - **A hang is a candidate.** Each wait is taken alone and alternatives count as "waits on all of them", so false alarms
   happen (`rd-mut-room`). Confirm one by simulation or a bounded check of that cycle.
+- For an overlapped write engine "every transaction has a W beat" is printed as assumed: the graph follows one wait at a
+  time, so it does not see that `next` waits for both AW and W.
 - **Overlap that shares state is refused:** two actions enabled together where one writes what the other reads.
 - Two-level transactions only (items in a transaction). A module must have a channel that opens or closes each one.
 - The AXI rules were written from memory; confirm them against IHI 0022.

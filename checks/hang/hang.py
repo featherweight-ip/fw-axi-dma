@@ -74,14 +74,16 @@ class Graph:
 
     def index(self, i, sk, mine, lead):
         """The channel whose items count this module's transactions, and whether its item opens or closes one: the
-        protocol's transaction channel if the module has it; else a channel that opens or closes every round."""
+        protocol's transaction channel if the module has it; else a channel that opens or closes every round. If other
+        actions may run before the protocol's item moves, its count says nothing about them: then an action that opens
+        every transaction, if there is one."""
         ops = lambda s: {q for q, _ in s.ops}
         first = [s for s in sk.sites if None in sk.preds[s.name]]
         order = sorted(mine, key=lambda p: mine[p].pin is not None)       # channels between modules first
+        apart = lambda p: not any(s.name in x for x in sk.overlap for s in sk.sites if p in ops(s))
         for p in order:
             if lead and self.role.get(mine[p].name) == lead:
-                return p, "opens"
-        apart = lambda p: not any(s.name in x for x in sk.overlap for s in sk.sites if p in ops(s))
+                return (None if apart(p) else self.opener(sk, mine, p)) or p, "opens"
         for p in order:
             if apart(p) and all(p in ops(s) for s in first):
                 return p, "opens"
@@ -91,6 +93,22 @@ class Graph:
             if apart(p) and me and after and after <= {s.name for s in first}:
                 return p, "closes"
         raise Unsupported(f"{i}: no channel to count transactions by")
+
+    @staticmethod
+    def opener(sk, mine, lead):
+        """An action that is never enabled together with another, and after which each `lead` item and each item to another
+        module is the first of its kind: it opens the transaction they belong to. As "<action>()", or None."""
+        own = [p for p, c in mine.items() if p == lead or c.pin is None]
+        for a in dict.fromkeys(s.name.split("/")[0] for s in sk.sites):
+            if any(n.split("/")[0] == a for x in sk.overlap for n in x):
+                continue
+            for p in own:
+                phi = sk.diff(a + "()", [p])[p]
+                if not phi or any(phi[s.name] != (0, 0) for s in sk.sites if any(q == p for q, _ in s.ops)):
+                    break
+            else:
+                return a + "()"
+        return None
 
     @staticmethod
     def reaches(sk, start, stop, goal):
@@ -120,7 +138,7 @@ class Graph:
     def module(self, i, sk, index, how, mine):
         phi = rates(sk, index)
         has = lambda p: {s.name for s in sk.sites if any(q == p for q, _ in s.ops)}
-        lead = has(index)
+        lead = has(index) or {s.name for s in sk.sites if s.name.split("/")[0] + "()" == index}
         if how == "closes":         # the closing item belongs to the transaction it ends, not to the next one
             phi = {p: f and {s: (a - (s not in lead), b - (s not in lead)) for s, (a, b) in f.items()}
                    for p, f in phi.items()}
@@ -176,7 +194,8 @@ class Graph:
 
     def assumed(self):
         """What the verdict takes from outside the graph: items of one transaction agree between modules."""
-        out = [f"{i}: every {x} item has at least one {p} item" for i, p, x, skip in self.notes if skip]
+        one = lambda x: x if x.endswith("()") else f"{x} item"
+        out = [f"{i}: every {one(x)} has at least one {p} item" for i, p, x, skip in self.notes if skip]
         g = sorted({f"{i}.{p}" for i, p, _, _ in self.notes})
         return out + ([f"{' and '.join(g)}: the items of one transaction belong together (as many beats taken as asked)"]
                       if len(g) > 1 else [])

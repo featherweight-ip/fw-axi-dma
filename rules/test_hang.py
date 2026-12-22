@@ -17,11 +17,12 @@ STUB = 'Proof(PROVED, "stub")'      # these tests are about the hang check only
 
 
 def engine(folder, file, mutant):
-    """The engine of `file` in a folder of its own, with one planted bug. Returns the folder."""
+    """The engine of `file` in a folder of its own, with one planted bug, or none. Returns the folder."""
     folder.mkdir()
     for f in GFORM.glob(file[:3] + "*.sv"):
         (folder / f.name).write_text(f.read_text())
-    (folder / file).write_text(mutate(mutant, (GFORM / file).read_text()))
+    if mutant:
+        (folder / file).write_text(mutate(mutant, (GFORM / file).read_text()))
     return folder
 
 
@@ -79,6 +80,48 @@ def test_hang_in_a_file_beside_it_is_seen(tmp_path, capsys):
     d = engine(tmp_path / "e", "rd_addr.sv", "rd-pace")
     rc, out = buffer(capsys, d / "rd_eng_top.sv", "cmd_a", "--set", "BUF=2")
     assert rc == 1 and "the original has a wait cycle too" in out
+
+
+WRITE = HERE / "overlap/example/wr_eng.sv"
+
+
+def test_overlap_of_the_write_engine_is_accepted(tmp_path, capsys):
+    new = tmp_path / "new.sv"
+    rc = check.main([str(HERE / "overlap"), str(WRITE), "--at", "beat", "-o", str(new)])
+    out = capsys.readouterr().out
+    assert rc == 0 and "proof       proved" in out and "hang        none" in out
+    assert "every plan() has at least one w item" in out        # counted by an action, as W may now go before AW
+    guard = lambda t: next(x for x in t.splitlines() if "begin : beat" in x)
+    assert "aw_done" in guard(WRITE.read_text()) and "aw_done" not in guard(new.read_text())
+
+
+@pytest.fixture
+def overlapped(tmp_path):
+    """The overlapped write engine with a W beat that also waits for room on AW, and `buf` entries there."""
+    def go(buf):
+        d = engine(tmp_path / f"e{buf}", "wr_eng.sv", None)
+        f, top = d / "wr_eng.sv", d / "wr_eng_top.sv"
+        new = WRITE.read_text().replace("&& aw_done) begin : beat", "&& aw.room) begin : beat")
+        assert new != WRITE.read_text()
+        f.write_text(new)
+        text, n = re.subn(r"(rv_if #\([^;]*?)\)(\s+aw\s)", rf"\1, .BUF({buf}))\2", top.read_text())
+        assert n == 1
+        top.write_text(text)
+        return f, top
+    return go
+
+
+@pytest.mark.parametrize("buf", [1, 2])
+def test_planted_wait_in_the_overlapped_write_engine(overlapped, buf):
+    """One entry can hang, two cannot; the bench says the same."""
+    f, top = overlapped(buf)
+    design = check.Design(f, {"RV_BUF": 1})
+    cycle, _ = design.hang(design.contract()[2])
+    assert any("needs room (buffer 1) on AW" in x for x in cycle) if buf == 1 else cycle == []
+    sim = bench.build("gform", "dw32", swap=[f, top])
+    assert bench.sim(sim, 1, bench.NORMAL, limit=200000)[2].strip() == "ok"
+    text = bench.sim(sim, 1, "+awaitw", limit=200000)[2]
+    assert text.startswith("HANG") if buf == 1 else text.strip() == "ok"
 
 
 def test_no_verdict_is_a_refusal(run, monkeypatch):    # noqa: F811
