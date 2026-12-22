@@ -150,7 +150,6 @@ activemq-data/
 
 # Environments
 .env
-.envrc
 .venv
 env/
 venv/
@@ -216,3 +215,14 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+
+# IVPM output (anchored: packages may be a symlink)
+/packages
+/rundir/
+obj_dir/
+
+# Agent skill links (written by ivpm) and local agent settings
+/.agents/
+/.claude/
+/.cursor/
+/.codex/

@@ -1,0 +1,146 @@
+$schema: https://fvutils.github.io/ivpm/ivpm.schema.json
+
+package:
+  name: fw-axi-dma
+  description: One source of an AXI DMA's intent, realized differently for each question asked of it.
+  license: Apache-2.0
+  default-dep-set: dev
+
+  # Everything listed is pinned, tools included: results shown in the demo must
+  # not change because a dependency moved. (Not pinned: the small Python
+  # packages these pull in, such as pydantic and networkx.) The root's pins win
+  # over the unpinned entries in the dependencies' own manifests; `deps: skip`
+  # keeps a dependency's developer tools out. To move one, edit its commit and
+  # run `ivpm update`, then rerun the baseline.
+  dep-sets:
+  - name: use
+    description: The reference design and the AXI protocol kit.
+    deps:
+    - name: verilog-axi
+      description: Alex Forencich's axi_dma (MIT), unmodified. The reference.
+      url: https://github.com/alexforencich/verilog-axi.git
+      commit: 516bd5dadc3365b7f9e225d2af8fe0b8d804fe53
+      type: raw
+      cache: true
+    - name: fw-proto-axi
+      description: AXI4 parameters, burst arithmetic, pin checker and its protocol facts.
+      doc: |
+        Head of branch fw-verilog-axi-learn, not main: main has no protocol
+        facts on the checker. This commit adds `fw_after`: which events a
+        response must wait for.
+        Used as files only, so its fw-hdl dependency is not fetched.
+      url: https://github.com/featherweight-ip/fw-proto-axi.git
+      commit: 0855bb3a4c535e11230c82c930f4fd53b18c155c
+      type: raw
+      deps: skip
+
+  - name: impl
+    description: Area and timing. Yosys, OpenROAD/OpenSTA and the sky130 PDK.
+    deps:
+    - name: dv-flow-liborfs
+      url: https://github.com/dv-flow/dv-flow-liborfs.git
+      commit: 562248aaba06ea2ec4244b06be8de9fd830f9c24
+      deps: skip
+    - name: dv-flow-libsynth
+      url: https://github.com/dv-flow/dv-flow-libsynth.git
+      commit: aaceb9a505f5917b89379cd787366f6238c6dced
+      deps: skip
+    - name: openroad-bin
+      url: https://github.com/EDAPack/openroad-bin
+      src: gh-rls
+      version: 26Q4-3723-ge545fa7c8a.49098419647
+      cache: true
+      prerelease: true
+    - name: openroad-pdk-sky130
+      url: https://github.com/EDAPack/openroad-bin
+      src: gh-rls
+      version: 26Q4-3723-ge545fa7c8a.49098419647
+      file: openroad-pdk-sky130.tar.gz
+      cache: true
+      prerelease: true
+
+  - name: dev
+    description: All of the above, with the front end, IR, solver, simulators and formal.
+    uses: [use, impl]
+    deps:
+    # SystemVerilog G-form/P-form -> Zuspec IR -> proofs and RTL
+    - name: fw-hdl-spec
+      url: https://github.com/featherweight-hdl/fw-hdl-spec.git
+      commit: 9ebe6cc3d3077259d106533efc6b8187d04ae92e
+    - name: fw-hdl-fe-sv
+      url: https://github.com/featherweight-hdl/fw-hdl-fe-sv.git
+      commit: 7845a4c33f021b6bd836986be275ab55e503468b
+      dep-set: default
+    - name: zuspec-ir-core
+      url: https://github.com/zuspec/zuspec-ir-core.git
+      commit: 3ae3440ba3da99038838440435343829c8cd6f6d
+      deps: skip
+    - name: zuspec-fe-sv
+      url: https://github.com/zuspec/zuspec-fe-sv.git
+      commit: 8b706cd2af82be32345e2a96476d232b1e9ba0d0
+      deps: skip
+    - name: zuspec-synth
+      description: Lowering, equivalence proofs and the solver interface (dv-solve).
+      url: https://github.com/zuspec/zuspec-synth.git
+      commit: 30553077f2075d26a915e3e791e5572f1ef6f2d2
+      dep-set: default
+    - name: zuspec-be-sv
+      url: https://github.com/zuspec/zuspec-be-sv.git
+      commit: 4eadbd49b0d61aa1ebc81a86f3ee773caedfbb7d
+      dep-set: default
+    - name: zuspec-dataclasses
+      url: https://github.com/zuspec/zuspec-dataclasses.git
+      commit: e2ccd3e7a3f131a23d6be8caeaefb11cc4a52eb8
+      dep-set: default
+    - name: zuspec-be-py
+      url: https://github.com/zuspec/zuspec-be-py.git
+      commit: c7d1053a4ad8886b78f9fb853e5553e80c595148
+      deps: skip
+
+    # Flow
+    - name: dv-flow-mgr
+      url: https://github.com/dv-flow/dv-flow-mgr.git
+      commit: e68c3ac88abd361f4f3b688552234fcd29b4a0e7
+      deps: skip
+    - name: dv-flow-libhdlsim
+      url: https://github.com/dv-flow/dv-flow-libhdlsim.git
+      commit: cef98b132d0caf4b273e70e4e908023a448541ae
+      deps: skip
+    - name: svdep
+      url: https://github.com/fvutils/svdep.git
+      commit: 3289f20f2fe69d8f510934e779035ba2fed1194b
+      deps: skip
+    - name: dv-flow-libformal
+      url: https://github.com/dv-flow/dv-flow-libformal.git
+      commit: 47c29d736076985978e1f8674d2851048333258c
+      deps: skip
+
+    # Tools
+    - name: verilator
+      url: https://github.com/edapack/verilator-bin
+      src: gh-rls
+      version: v5.055.42746242262
+      cache: true
+    - name: iverilog
+      description: Used by zuspec-synth's stream-equivalence fuzzer.
+      url: https://github.com/edapack/iverilog-bin
+      src: gh-rls
+      version: v13.0.47695760311
+      cache: true
+    - name: yosys
+      description: Synthesis, and sby with its solvers for formal.
+      url: https://github.com/edapack/yosys-bin
+      src: gh-rls
+      version: v0.71.47692990217
+      cache: true
+      dep-set: default
+    - name: dv-solve
+      description: The solver behind zuspec-synth's proofs.
+      src: pypi
+      version: "==0.9.0"
+    - name: pyslang
+      src: pypi
+      version: "==12.2.0"
+    - name: pytest
+      src: pypi
+      version: "==9.2.0"
