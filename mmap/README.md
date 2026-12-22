@@ -117,7 +117,37 @@ link wr system.s_axi_awvalid[1]
 The DMA goes where software sends it, so `ANY` over its whole address space is all the hardware can say. The system then narrows it: this DMA
 cannot write to RAM 0. If more is known about the software, a smaller `ANY` region says so, and is checked like any map.
 
-`python mmap/system/run.py` (about 15 s when it must build) checks, by simulation: data goes CPU -> RAM 0 -> DMA -> RAM 1 -> CPU, also within RAM 1
+`python mmap/system/run.py` (about 25 s when it must build) checks, by simulation: data goes CPU -> RAM 0 -> DMA -> RAM 1 -> CPU, also within RAM 1
 and up to the end of the windows, and no map complains, with verilog-axi's DMA and with this repo's G-form. A smaller promise (the DMA reads only
 RAM 0), broken by a copy the crossbar allows, is reported by that promise alone. By extraction: all links and maps are as expected and the
-same for both DMAs, and an initiator without its own map is named. Addresses outside every window are not tried here.
+same for both DMAs, and an initiator without its own map is named.
+
+## What each initiator reaches
+
+`python mmap/reach.py` (same arguments as `extract.py`; `reach()` returns data) computes the system map from the local ones: start at an
+initiator's link, look the address up in the map on that link, follow the route to the next link, until a target's map has it. For the DMA's writes:
+
+```
+system.dma.m_axi writes
+  0x00000000..0x0003ffff -> nothing: not in system.xbar_map.s_port[1].wr
+  0x00040000..0x0004ffff -> system.ram[1].mem.s_axi 0x0..0xffff (MEM)
+  0x00050000..0xffffffff -> nothing: not in system.xbar_map.s_port[1].wr
+```
+
+Every address of the initiator is in exactly one line; a hole names the map that has no region for it. A line outside the initiator's own `ANY`
+map ends in "not meant to be used". A target that gets fewer address bits than its window has repeats in it, and is listed once per repetition.
+Loops, incomplete local maps, and links where two maps claim to say what is behind them are errors.
+
+`python mmap/system/run.py reach packed` compares this with where single accesses really end up, for both initiators, reads and writes.
+`mmap/system/probe.sv` does not know the maps: every word of both RAMs holds its own place, so a read tells where it came from, and a write is
+found by searching both RAMs for changed words. Tried: both sides of every computed edge; and, not taken from the map, both sides of every power
+of two from 4 KB up, 32 random addresses, and each window's first address with each higher bit changed. All 448 accesses per
+configuration end where computed, or are refused with a decode error and touch no RAM. `packed` has several windows per RAM, placed by the
+crossbar itself, so RAM 1 is seen at two addresses. The same results held against a wrong map differ exactly where that map is wrong.
+
+Limits: the edges are all tried, the inside of a range only in samples; single aligned words only, one at a time, with a reset before each (the
+crossbar does not recover from a decode error, see above). Address translation has no form in the local maps yet. Two levels, repetition and loops
+are checked on maps made by hand (`search`), not on a design. `packed` and `reach` use verilog-axi's DMA, not the G-form.
+
+Seen on the way: when software tells the DMA to copy from a hole, the DMA reports the read as failed (error 5), but still writes zeros to the
+destination and reports that write as good. A copy to a hole is reported as failed (error 7). The check holds the DMA to both.

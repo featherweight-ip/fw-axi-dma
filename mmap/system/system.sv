@@ -4,8 +4,9 @@
 //   uses[i]   what it is meant to address. Software decides that, for the CPU and the DMA alike: any of the 32 bit space.
 //   xbar_map  what it can address: the windows of the crossbar and which RAM each port is connected to.
 module system import mmap_pkg::*; #(
-    parameter bit [63:0] M_BASE_ADDR = {32'h0004_0000, 32'h0001_0000},
-    parameter bit [63:0] M_ADDR_WIDTH = {32'd16, 32'd16},
+    parameter int M_REGIONS = 1,                              // windows per RAM
+    parameter bit [2*M_REGIONS*32-1:0] M_BASE_ADDR = {32'h0004_0000, 32'h0001_0000},
+    parameter bit [2*M_REGIONS*32-1:0] M_ADDR_WIDTH = {2*M_REGIONS{32'd16}},
     parameter bit [3:0] M_CONNECT_READ = 4'b1111,
     parameter bit [3:0] M_CONNECT_WRITE = 4'b1101)            // the DMA cannot write to RAM 0
   (input logic clk, rst,
@@ -91,13 +92,13 @@ module system import mmap_pkg::*; #(
     mmap_watch #(1, MAP) rd_map (.clk, .rst, .acc(rd));
   end
 
-  axi_crossbar #(.S_COUNT(2), .M_COUNT(2), .S_ID_WIDTH(8), .M_BASE_ADDR(M_BASE_ADDR), .M_ADDR_WIDTH(M_ADDR_WIDTH),
+  axi_crossbar #(.S_COUNT(2), .M_COUNT(2), .S_ID_WIDTH(8), .M_REGIONS(M_REGIONS), .M_BASE_ADDR(M_BASE_ADDR), .M_ADDR_WIDTH(M_ADDR_WIDTH),
       .M_CONNECT_READ(M_CONNECT_READ), .M_CONNECT_WRITE(M_CONNECT_WRITE)) xbar (.*,
     .s_axi_awlock('0), .s_axi_awcache('0), .s_axi_awprot('0), .s_axi_awqos('0), .s_axi_awuser('0), .s_axi_wuser('0),
     .s_axi_arlock('0), .s_axi_arcache('0), .s_axi_arprot('0), .s_axi_arqos('0), .s_axi_aruser('0),
     .s_axi_buser(), .s_axi_ruser(), .m_axi_awqos(), .m_axi_awregion(), .m_axi_awuser(), .m_axi_wuser(),
     .m_axi_arqos(), .m_axi_arregion(), .m_axi_aruser(), .m_axi_buser('0), .m_axi_ruser('0));
-  mmap_axi_crossbar #(.S_COUNT(2), .M_COUNT(2), .S_ID_WIDTH(8), .M_BASE_ADDR(M_BASE_ADDR), .M_ADDR_WIDTH(M_ADDR_WIDTH),
+  mmap_axi_crossbar #(.S_COUNT(2), .M_COUNT(2), .S_ID_WIDTH(8), .M_REGIONS(M_REGIONS), .M_BASE_ADDR(M_BASE_ADDR), .M_ADDR_WIDTH(M_ADDR_WIDTH),
       .M_CONNECT_READ(M_CONNECT_READ), .M_CONNECT_WRITE(M_CONNECT_WRITE)) xbar_map (.*);
 
   for (genvar m = 0; m < 2; m++) begin : ram

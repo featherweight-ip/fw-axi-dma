@@ -5,7 +5,7 @@ python mmap/extract.py --top TOP [-D NAME[=VALUE] ...] [-G NAME=VALUE ...] FILE 
 Reads the design with pyslang, no netlist. Map modules are recognised by name (mmap/lib); components by their pins: an instance with
 `<prefix>awaddr` and `<prefix>awvalid`, or the same with `ar`, has an AXI interface. A link is one address channel: the net of its
 valid signal, followed up through the ports. A map belongs to the link its view watches, a component to the links its pins are on.
-Nothing here is global: what an initiator reaches through several maps is not computed here."""
+Nothing here is global: what an initiator reaches through several maps is computed in reach.py."""
 import argparse
 import re
 import sys
@@ -374,14 +374,19 @@ def extract(files, top, defines=(), params=(), edit=None):
     return Extractor(next(i for i in c.getRoot().topInstances if i.name == top)).ir
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+def arguments(doc):
+    """The local maps of the design on the command line."""
+    p = argparse.ArgumentParser(description=doc.split("\n")[0])
     p.add_argument("--top", required=True)
     p.add_argument("-D", action="append", default=[], metavar="NAME[=VALUE]")
     p.add_argument("-G", action="append", default=[], metavar="NAME=VALUE")
     p.add_argument("files", nargs="+")
     a = p.parse_args()
-    ir = extract(a.files, a.top, a.D, a.G)
+    return extract(a.files, a.top, a.D, a.G)
+
+
+def main():
+    ir = arguments(__doc__)
     print(ir.dump())
     return bool(ir.errors)
 
