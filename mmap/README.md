@@ -25,3 +25,36 @@ What follows for the library:
 - A behaviour module must not index a map itself. `ModuleMapper` accepts `MAP[1].base`, but the IR then holds the map as a bare
   number without field layout or index order: `[N-1:0]` and `[0:N-1]` give the same IR for different values. A field named by
   a localparam first (`localparam B = MAP[1].base`) arrives correctly.
+
+## The library
+
+`mmap/lib/`: a design states its map by instancing these modules. `mmap/example/example.sv` shows the passive ones on two initiator
+ports, the unmodified `axi_crossbar` and two RAMs; `mmap/example/decode.sv` shows the active one.
+
+| Module | What it is |
+|---|---|
+| `mmap_pkg` | `region_t` (kind, base, size as a power of two, port) and `access_t` (address, bytes, read or write) |
+| `mmap_decode` | active map: it is the decoder, address in, hit and port out |
+| `mmap_axi_view` | turns the address channels of one AXI interface into accesses |
+| `mmap_watch` | passive map of one interface: every access lies in one region |
+| `mmap_none` | the explicit "none": this interface never carries an access |
+| `mmap_route` | passive route: an access leaves through the port the map names, address unchanged |
+| `mmap_axi_crossbar` | the map of an `axi_crossbar`, from the same parameters and connections: nothing is typed twice |
+| `mmap_rules` | inside every map: misaligned or overlapping regions stop elaboration |
+
+An initiator whose addresses software decides (a DMA) gets a map with one region of kind `ANY`, not `mmap_none`.
+
+`python mmap/example/run.py` (about 20 s) checks it. By simulation: the decoder at 65536 addresses; the crossbar's map with given and
+with default windows; nine wrong maps, each caught by the assertion meant for it. By synthesis: the passive modules add no cells
+(same count of every cell type with and without them, after flattening, before mapping to gates).
+
+Limits:
+
+- The assertions are checked in simulation only: they see the traffic that occurs, and nothing is proved for all traffic.
+- "Address unchanged" compares the sums of the addresses that came in and left whenever none is on its way, not one by one.
+- An access that enters and never leaves or gets an answer is not reported: there is no time limit in the map.
+- `M_SECURE` is refused. The AXI view reports what an access covers; it is not an AXI protocol checker.
+
+A fact about the crossbar, found here: after a decode error with nothing else in flight, that port and direction accept no further
+mapped access. `axi_crossbar_addr` counts the error as a finished transaction but not as a started one, so `trans_count_reg` goes below
+zero and `trans_limit` holds. The testbench resets after each error; `run.py` checks that the hang is still there.
