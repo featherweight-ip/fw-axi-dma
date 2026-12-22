@@ -90,6 +90,11 @@ def look(pieces, addr):
     return (p.target, p.at + addr - p.lo) if p.target else (None, None)
 
 
+def dead_ends(system):
+    """Where an initiator is meant to go but nothing is: each access there will be a decode error. One line per range."""
+    return [f"{who} is meant to {'write' if d == 'wr' else 'read'} {p}" for (who, d), pieces in system.items() for p in pieces if p.meant and not p.target]
+
+
 def dump(system):
     return "\n".join(line for (who, d), pieces in system.items() for line in (f"{who} {'writes' if d == 'wr' else 'reads'}", *(f"  {p}" for p in pieces)))
 

@@ -151,3 +151,27 @@ are checked on maps made by hand (`search`), not on a design. `packed` and `reac
 
 Seen on the way: when software tells the DMA to copy from a hole, the DMA reports the read as failed (error 5), but still writes zeros to the
 destination and reports that write as good. A copy to a hole is reported as failed (error 7). The check holds the DMA to both.
+
+## Four faults, and who catches them
+
+`python mmap/system/run.py wrong_window wrong_port deleted_map decode_error` plants each fault in a copy of `system.sv`. The crossbar is never
+changed, only what is said about it. Every message must name the right instance, and no other message is allowed.
+
+| Fault | Extraction (no simulation) | Simulation: assertion of the map, and computed map against probes |
+|---|---|---|
+| Window of RAM 1 half as long in the crossbar's map | silent | `xbar_map.s_port[i].*.out_port[1].a_port`, with the address |
+| The same window twice as long | silent | `xbar_map.s_port[i].*.a_left`, only when something goes to the part that is not there |
+| Crossbar's map with its two target ports swapped | silent | `a_port`, on every access that reaches a RAM |
+| RAM map with the index forgotten: both watch RAM 1 | `ram[0].mem.s_axi: no map ...` | not run |
+| Maps of the two equal RAMs swapped | **not caught** | not run: both maps say the same |
+| Deleted: reads of RAM 1, or the crossbar's whole map | each interface left without one is named | not run: a map that is gone cannot complain |
+| Decode error: software means to use a hole | `dead_ends()` in `reach.py`, if the initiator's `ANY` map is precise | `a_hole`, always; `a_mapped` of the initiator, if precise |
+
+- Extraction finds what is missing or connected to the wrong thing; only simulation finds what is untrue. In the three simulated map faults,
+  the accesses that set off an assertion of their port are exactly those that end elsewhere than computed.
+- A window that is too long stays unnoticed until an access goes there. The probes do, because they try both sides of every computed edge.
+- The swapped twins do no harm (what each initiator reaches is computed right), but the map inside `ram[0]` then speaks for `ram[1]`.
+- A decode error is not a fault of a map, so `mmap_route` gives a warning (`a_hole`: port and address), not an error. It appears for each of the
+  refused probes and for no other.
+- With `ANY` over 32 bits, as in `system.sv`, nothing is promised, so `dead_ends()` lists every hole. In `decode_error` the initiators promise to
+  use only the two RAMs. Exactly one contradiction is left, found without simulation: the DMA is meant to write RAM 0 and has no path to it.

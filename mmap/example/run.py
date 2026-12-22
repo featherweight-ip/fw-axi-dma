@@ -78,7 +78,7 @@ def wrong_maps():
         need(first, f"{name} is not caught by {label}")
         out.append(f"\n    {name:14} {first[1]}: {first[2]}")
     for name in ("right", "xbar_map"):
-        need(f".{name}." not in log, f"{name} complains")
+        need(not re.search(rf"%Error.*\.{name}\.", log), f"{name} complains")
     return "each is caught by the assertion meant for it:" + "".join(out)
 
 
