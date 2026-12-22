@@ -1,6 +1,9 @@
 """Shortest period and area of an engine after placement, clock tree, timing repair and global routing (sky130hd, tt, 25C, 1.8V).
 
-  python checks/ppa/place.py [rd] [wr] [--aw 32] [--dw 32] [--tight 1.0] [-v] [--detail]
+  python checks/ppa/place.py [rd] [wr] [rd_cs ...] [--aw 32] [--dw 32] [--tight 1.0] [-v] [--detail]
+
+Designs: rd, wr as they are; _cs with carry_select, _data2 with two entries on the data channels, _both with both. If the plain
+engine is in the list, the others are compared with it run by run; a change counts only if all runs agree on its sign.
 
 run.py makes the netlists, one per `fast` recipe; place.tcl places each at two core utilizations. Recipe and utilization have
 no meaning for the design, so the spread over these 10 runs is the noise: compare two designs run by run, not by one number.
@@ -50,19 +53,22 @@ def detail(ex, job, syn, tight):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("design", nargs="*", default=["rd", "wr"])
+    p.add_argument("design", nargs="*", default=["rd", "wr"], metavar="design", help=", ".join(run.DESIGNS))
     p.add_argument("--aw", type=int, default=32)
     p.add_argument("--dw", type=int, default=32)
     p.add_argument("--tight", type=float, default=1.0)
     p.add_argument("--detail", action="store_true")
     p.add_argument("-v", action="store_true")
     a = p.parse_args()
+    if bad := [n for n in a.design if n not in run.DESIGNS]:
+        p.error(f"no such design: {', '.join(bad)}")
     defs, base = [f"AW={a.aw}", f"DW={a.dw}"], run.OUT / f"place_a{a.aw}d{a.dw}"
     base.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(2) as ex:
-        jobs = {n: (n, n[:2], None, f"{n[:2]}_eng_top", defs, base) for n in a.design}
+        jobs = {n: (n, s, f, f"{s}_eng_top", defs, base) for n, (s, f) in run.make(ex, a.design, defs, base).items()}
         syns = dict(zip(jobs, ex.map(run.measure, jobs.values())))
         todo = {n: (detail if a.detail else sweep)(ex, j, syns[n], a.tight) for n, j in jobs.items()}
+        placed = {}
         for n, fs in todo.items():
             syn = syns[n]
             if a.detail:
@@ -70,7 +76,7 @@ def main():
                 print(f"{n}: period {r['period'] + r['slack'] - r['estimated']:.3f} ns estimated, {r['period']:.3f} extracted; "
                       f"{drc} rule violations")
                 continue
-            res = {k: f.result() for k, f in fs.items()}
+            res = placed[n] = {k: f.result() for k, f in fs.items()}
             med = {k: statistics.median(r[k] for r in res.values()) for k in ("period", "area", "latency")}
             ps = [r["period"] for r in res.values()]
             fast = [syn[r] for r in run.RECIPES if r != "own"]
@@ -81,6 +87,11 @@ def main():
                 if r != "own":
                     print(f"  {r:8} before {syn[r][1]:.2f}  placed " + "  ".join(
                         f"{u}%: {res[r, u]['period']:.2f} ns {res[r, u]['area']:.0f}" for u in UTILS))
+        for n, res in placed.items():
+            if n != n[:2] and n[:2] in placed:
+                was = placed[n[:2]]
+                print(f"{n} against {n[:2]}, smallest .. largest change over {len(res)} pairs: "
+                      f"period ns {run.verdict(was, res, 'period', 2)}; area um2 {run.verdict(was, res, 'area', 0)}")
 
 
 if __name__ == "__main__":

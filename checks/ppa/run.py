@@ -63,9 +63,48 @@ def rewrite(rule, src, out, defs, *opts):
     return out
 
 
+# design: (side, the rewritten files it uses, by their name in made() of make)
+DESIGNS = {"rd": ("rd", ()), "rd_cs": ("rd", ("carry",)), "rd_seq": ("rd", ("seq",)), "rd_ov": ("rd", ("overlap",)),
+           "rd_buf2": ("rd", ("buffer",)), "rd_data2": ("rd", ("data2",)), "rd_both": ("rd", ("carry", "data2")),
+           "wr": ("wr", ()), "wr_cs": ("wr", ("carry",)), "wr_data2": ("wr", ("data2",)), "wr_both": ("wr", ("carry", "data2"))}
+DATA = {"rd": ("r", "axis"), "wr": ("axis", "w")}
+
+
+def make(ex, names, defs, base):
+    """{design: (side, rewritten files)}. Every rule must be accepted. The rules' own hang check sees one rule at a time: for a
+    design with two rules, run checks/hang/hang.py --with both files."""
+    def made(side, kind):
+        mod, top = G / f"{ALONE[side][0]}.sv", G / f"{side}_eng_top.sv"
+        before, buf = ROOT / "rules/overlap/example/rd_addr.sv", ("--set", "BUF=2")
+        if kind == "seq":
+            return before
+        out = base / kind
+        out.mkdir(exist_ok=True)
+        if kind == "carry":
+            return rewrite("carry_select", mod, out / mod.name, defs)
+        if kind == "overlap":
+            return rewrite("overlap", before, out / before.name, defs, "--at", "start")
+        if kind == "buffer":
+            return rewrite("buffer", top, out / top.name, defs, "--at", "cmd_a", *buf)
+        # two entries on the channels the data goes through: the buffer rule twice, the second time on its own result
+        (base / "data1").mkdir(exist_ok=True)
+        first, second = DATA[side]
+        mid = rewrite("buffer", top, base / "data1" / top.name, defs, "--at", first, *buf)
+        return rewrite("buffer", mid, out / top.name, defs, "--at", second, *buf)
+
+    need = dict.fromkeys((DESIGNS[n][0], k) for n in names for k in DESIGNS[n][1])
+    done = {x: ex.submit(made, *x) for x in need}
+    done = {x: f.result() for x, f in done.items()}
+    return {n: (DESIGNS[n][0], [done[DESIGNS[n][0], k] for k in DESIGNS[n][1]]) for n in names}
+
+
 def files(side, swap):
+    """Sources of an engine; swap: files that replace the G-form's file of the same name."""
+    new = {f.stem: f for f in swap}
+    if len(new) != len(swap) or not new.keys() <= set(MODS[side]):
+        raise SystemExit(f"cannot use these files together in the {side} engine: {', '.join(map(str, swap))}")
     return [ROOT / "model/rv_if.sv", ROOT / f"model/{side}_eng_top_types_pkg.sv",
-            *(swap if swap and swap.stem == m else G / f"{m}.sv" for m in MODS[side])]
+            *(new.get(m, G / f"{m}.sv") for m in MODS[side])]
 
 
 def measure(job):
@@ -121,8 +160,8 @@ def cycles(job):
 
 
 def verdict(b, a, i, unit):
-    """Paired over the fast recipes. b, a: measure() of before and after; i: 0 area, 1 period."""
-    ds = [a[r][i] - b[r][i] for r in RECIPES if r != "own"]
+    """Paired over the fast recipes. b, a: measure() of before and after; i: 0 area, 1 period. Also takes the results of place.py."""
+    ds = [a[r][i] - b[r][i] for r in b if r != "own"]
     word = "less" if max(ds) < 0 else "more" if min(ds) > 0 else "same" if not any(ds) else "none (noise)"
     return f"{min(ds):+.{unit}f} .. {max(ds):+.{unit}f} {word}"
 
@@ -131,42 +170,22 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--aw", type=int, default=32)
     p.add_argument("--dw", type=int, default=32)
-    p.add_argument("--rule", choices=("carry_select", "overlap", "buffer"), help="this rule only")
+    p.add_argument("--rule", choices=("carry_select", "overlap", "buffer", "both"),
+                   help="this rule only; both: carry_select with two entries on the data channels")
     p.add_argument("-v", action="store_true")
     a = p.parse_args()
     defs, base = [f"AW={a.aw}", f"DW={a.dw}"], OUT / f"a{a.aw}d{a.dw}"
     base.mkdir(parents=True, exist_ok=True)
-    before = ROOT / "rules/overlap/example/rd_addr.sv"
-    new = {k: base / k for k in ("carry", "overlap", "buffer", "data1", "data2")}
-    for d in new.values():
-        d.mkdir(exist_ok=True)
-
-    def deeper(side, first, second):
-        """Two entries on the channels the data goes through: the buffer rule twice, the second time on its own result."""
-        top, buf = f"{side}_eng_top.sv", ("--set", "BUF=2")
-        mid = rewrite("buffer", G / top, new["data1"] / top, defs, "--at", first, *buf)
-        return rewrite("buffer", mid, new["data2"] / top, defs, "--at", second, *buf)
-
     rows = [x for x in (("carry_select read", "rd", "rd_cs"), ("carry_select write", "wr", "wr_cs"), ("overlap", "rd_seq", "rd_ov"),
                         ("buffer cmd_a 1>2", "rd", "rd_buf2"), ("buffer r, axis 1>2", "rd", "rd_data2"),
-                        ("buffer axis, w 1>2", "wr", "wr_data2")) if not a.rule or x[0].startswith(a.rule)]
+                        ("buffer axis, w 1>2", "wr", "wr_data2"),
+                        ("both read", "rd", "rd_both"), ("both write", "wr", "wr_both")) if not a.rule or x[0].startswith(a.rule)]
     with ThreadPoolExecutor(2) as ex:
-        data = [ex.submit(deeper, *x) for x in (("rd", "r", "axis"), ("wr", "axis", "w"))]
-        made = [ex.submit(rewrite, *j) for j in (
-            ("carry_select", G / "rd_addr.sv", new["carry"] / "rd_addr.sv", defs),
-            ("carry_select", G / "wr_eng.sv", new["carry"] / "wr_eng.sv", defs),
-            ("overlap", before, new["overlap"] / "rd_addr.sv", defs, "--at", "start"),
-            ("buffer", G / "rd_eng_top.sv", new["buffer"] / "rd_eng_top.sv", defs, "--at", "cmd_a", "--set", "BUF=2"))]
-        cs_rd, cs_wr, ov, buf = (m.result() for m in made)
-        rd_data, wr_data = (m.result() for m in data)
-        designs = {"rd": ("rd", None), "wr": ("wr", None), "rd_cs": ("rd", cs_rd), "wr_cs": ("wr", cs_wr),
-                   "rd_seq": ("rd", before), "rd_ov": ("rd", ov), "rd_buf2": ("rd", buf),
-                   "rd_data2": ("rd", rd_data), "wr_data2": ("wr", wr_data)}
-        designs = {n: x for n, x in designs.items() if any(n in row[1:] for row in rows)}
+        designs = make(ex, dict.fromkeys(n for row in rows for n in row[1:]), defs, base)
         jobs = {}
         for n, (s, f) in designs.items():
             jobs[n, "engine"] = (n, s, f, f"{s}_eng_top", defs, base)
-            if n not in ("rd_buf2", "rd_data2", "wr_data2"):
+            if not f or f[0].stem == ALONE[s][0] and len(f) == 1:
                 jobs[n, "alone"] = (n + "_alone", s, f, "alone", defs, base)
         lat = {n: ex.submit(cycles, jobs[n, "engine"]) for n in designs if n.startswith("rd")}
         res = dict(zip(jobs, ex.map(measure, jobs.values())))
