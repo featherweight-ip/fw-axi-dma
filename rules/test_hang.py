@@ -6,8 +6,9 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path[:0] = [str(HERE), str(HERE.parent / "bench")]
 import check                    # noqa: E402
+import run as bench             # noqa: E402
 from mutate import mutate       # noqa: E402
 from test_check import AR, GUARD, run    # noqa: E402,F401
 
@@ -50,6 +51,28 @@ def test_buffer_that_an_engine_needs_can_be_added_but_not_taken_out(tmp_path, ca
     rc, out = buffer(capsys, top, "aw", "--set", "BUF=1")
     assert rc == 1 and "proof       proved" in out and "the original has none" in out
     assert out.rstrip().endswith("REFUSED     the rewritten engine can hang")
+
+
+def test_the_bench_agrees_with_the_refusal(tmp_path):
+    """The two engines of the test above, simulated: only the refused one hangs, and only with a subordinate that takes no
+    AW before it sees W data. It then stops at the first write. Two builds the first time (about 20 s), then reused."""
+    d = engine(tmp_path / "e", "wr_eng.sv", "mut")
+    top, trace = d / "wr_eng_top.sv", {}
+    plain = top.read_text()
+    for buf in (2, 1):
+        new = re.sub(r"(rv_if #\([^;]*?)\)(\s+aw\s)", rf"\1, .BUF({buf}))\2", plain)
+        assert new.count(f".BUF({buf})") == 1
+        top.write_text(new)
+        sim = bench.build("gform", "dw32", swap=[d / "wr_eng.sv", top])
+        for mode in (bench.NORMAL, "+awaitw"):
+            ok, _, text, trc = bench.sim(sim, 1, mode)
+            trace[buf, mode] = trc.read_text().splitlines()
+            assert text.strip() == "ok" if (buf, mode) != (1, "+awaitw") else text == "HANG rd_status=100 wr_status=0"
+    good, hung = trace[2, "+awaitw"], trace[1, "+awaitw"]
+    assert trace[1, "normal"] == trace[2, "normal"] == good
+    bench.sim(sim, 1, "+awaitw", limit=200000)      # half the time, the same trace: stuck, not slow
+    assert trc.read_text().splitlines() == hung
+    assert hung == [x for x in good if x.startswith("AR ")]     # all the reads, and not one AW or W beat
 
 
 def test_hang_in_a_file_beside_it_is_seen(tmp_path, capsys):

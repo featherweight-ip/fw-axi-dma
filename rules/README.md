@@ -80,6 +80,44 @@ def prove(site): return Proof(status, what, detail)
   says nothing about the engine's progress: fewer items can hang an engine, and only the hang check sees that.
 - The matcher, slang, yosys, sby, z3 and bitwuzla are trusted.
 
+## A rewrite that is right by itself and hangs the engine
+
+The planted bug `mut` makes a W beat also wait for room on AW. With two entries on `aw` that is harmless; with one it is not.
+Taking the second entry out is an ordinary use of the `buffer` rule:
+
+```
+mkdir -p rundir/rw/need/deep rundir/rw/need/shallow; cp model/gform/wr_*.sv rundir/rw/need/deep/
+python -c 'import sys; sys.path.insert(0, "checks/hang"); from mutate import mutate; print(mutate("mut", sys.stdin.read()), end="")' \
+    < model/gform/wr_eng.sv > rundir/rw/need/deep/wr_eng.sv
+python rules/check.py rules/buffer model/gform/wr_eng_top.sv --at aw --set BUF=2 -o rundir/rw/need/deep/wr_eng_top.sv
+python rules/check.py rules/buffer rundir/rw/need/deep/wr_eng_top.sv --at aw --set BUF=1          # REFUSED
+```
+
+```
+   proof       proved, 0.5 s: aw gives the items it took, in the same order, at any timing ...
+   hang        POSSIBLE in wr_eng_top after the rewrite; the original has none. Each waits for the next:
+               AW item taken AXI, AW-W: W item offered [any of them]
+               W item offered is made by e.beat/axis+ent+w
+               e.beat/axis+ent+w needs room (buffer 1) on AW item taken
+   REFUSED     the rewritten engine can hang
+```
+
+A refused file is not written, so to simulate it put `.BUF(1)` in a copy by hand (`shallow/`, with the same `wr_eng.sv`):
+
+```
+python bench/run.py --with rundir/rw/need/shallow/wr_eng.sv rundir/rw/need/shallow/wr_eng_top.sv --strict
+```
+
+| 4 configurations, 3 seeds | normal | `+rout=1` | `+awaitw`: no AW taken before W data is seen |
+|---|---|---|---|
+| `aw` with 2 entries | 12 of 12 pass | 12 of 12 | 12 of 12 |
+| `aw` with 1 entry, refused | **12 of 12 pass**, up to 3% slower | 12 of 12 | **0 of 12: each hangs** at the first write, no AW or W beat taken |
+
+A pass means the original's traces. So the proof of the channel is true, a normal simulation sees nothing wrong, and only the
+check of the whole engine refuses the rewrite. The hang is the cycle the checker printed. Two limits of the example: the wait is
+planted (the unmodified engine is live with one entry), and the hang needs that subordinate, which AXI allows.
+`test_the_bench_agrees_with_the_refusal` repeats it for one configuration and seed.
+
 ## Rules
 
 | rule | state |
