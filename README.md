@@ -12,6 +12,7 @@ what may I change, where did it go wrong. It is the vehicle for a demo, and `axi
 | `model/shell/` | the original's pins around our engines, so its `axi_dma.v` takes them unchanged |
 | `bench/` | one AXI bench for the original and both forms |
 | `checks/hang/` | the hang check, from source and AXI's rules ([README](checks/hang/README.md)) |
+| `rules/` | pilot: rewrites that carry their own proof, and a checker for them ([README](rules/README.md)) |
 
 The original is not copied here: it comes from `packages/verilog-axi`, unmodified and pinned.
 

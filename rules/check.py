@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Check one rule on one source file: does it match, do its conditions hold, is it proved, what does it change?
+
+Usage: check.py <rule folder> <file.sv> [--at ACTION|LINE] [--set K=V ...] [-D NAME=V ...] [-o out.sv]
+Exit: 0 every match accepted, 1 a match refused, 2 no match. README.md has the format."""
+import argparse
+import dataclasses as dc
+import importlib.util
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path[:0] = [str(HERE), str(ROOT / "checks/hang")]
+
+import pyslang                                              # noqa: E402
+from load import load, top_instance                         # noqa: E402
+from match import fill, find                                # noqa: E402
+from skeleton import Unsupported, skeleton                  # noqa: E402
+
+PROVED, BOUNDED, FAILED, UNKNOWN = "proved", "bounded", "failed", "unknown"
+
+
+# ---------------------------------------------------------------- what a rule.py uses
+
+@dc.dataclass
+class Cond:
+    text: str
+    ok: object              # True, False, or None: not decided (refuses the rule, like False)
+    why: str = ""
+    declared: bool = False  # nobody checked it: printed again under "assumed"
+
+
+@dc.dataclass
+class Proof:
+    status: str             # PROVED | BOUNDED | FAILED | UNKNOWN; only PROVED accepts
+    what: str               # the statement, in one sentence
+    detail: str = ""        # the counterexample, the bound, or the reason
+
+
+@dc.dataclass
+class Site:
+    """One match: its text, the rule's parameters, and the elaborated design around it."""
+    match: object
+    params: dict
+    bind: dict              # name -> text, with the parameters and what rule.bind() adds
+    before: str
+    after: str
+    widths: dict            # name -> (bits, signed) for each $x that is an expression
+
+
+def prove_comb(site, out, inputs, assume="1"):
+    """before.sv and after.sv, as they stand, give $out the same value. Each input is an arbitrary value of the width it
+    has in the design; `assume` is a condition over the inputs."""
+    names = {**site.bind, **{i: f"i_{i}" for i in inputs}}
+    side = lambda text, r: fill(text, {**names, out: r}, avoid=" ".join(map(str, names.values())))
+    decl = lambda n, w: f"bit {'signed ' if w[1] else ''}[{w[0] - 1}:0] {n}"
+    ports = ", ".join("input " + decl(f"i_{i}", site.widths[i]) for i in inputs)
+    asm = fill(assume, names)
+    sv = f"""module m({ports}, output bit ok, output bit asm);
+  {decl('r1', site.widths[out])}; {decl('r2', site.widths[out])};
+  always_comb begin {side(site.before, 'r1')} end
+  always_comb begin {side(site.after, 'r2')} end
+  assign asm = {asm};  assign ok = !asm || r1 == r2;
+endmodule
+"""
+    show = ",".join(f"i_{i}" for i in inputs)
+    what = "for every " + ", ".join(f"{site.widths[i][0]}-bit ${i}" for i in inputs) \
+        + (f" with {fill(assume, {**names, **{i: '$' + i for i in inputs}})}" if assume != "1" else "") \
+        + f", ${out} gets the same value"
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "m.sv").write_text(sv)
+        try:
+            r = subprocess.run(["yosys", "-Q", "-p", "read_slang m.sv --top m; prep -top m; "
+                                f"sat -set asm 1 -show asm; log MARK; sat -prove ok 1 -show {show}"],
+                               cwd=d, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            return Proof(UNKNOWN, what, "yosys: no answer in 300 s")
+    can, _, log = r.stdout.partition("MARK\n")
+    if "SAT solving finished - model found" not in can:
+        return Proof(UNKNOWN, what, "no input meets the assumption, or yosys stopped: " + (r.stdout + r.stderr)[-400:])
+    if "no model found: SUCCESS" in log:
+        return Proof(PROVED, what, "yosys sat")
+    if "model found: FAIL" in log:
+        cex = re.findall(r"\\i_(\w+)\s+\S+\s+\S+\s+([01]+)\s*$", log, re.M)
+        return Proof(FAILED, what, "counterexample: " + ", ".join(f"${n} = 0x{int(v, 2):x}" for n, v in cex))
+    return Proof(UNKNOWN, what, (log + r.stderr)[-400:])
+
+
+# ---------------------------------------------------------------- the design
+
+class Widths(dict):
+    def __missing__(self, name):
+        raise SystemExit(f"${name}: slang gives no width for it, so the rule cannot be checked here")
+
+
+class Design:
+    """The engine that a module file belongs to: every file beside it, from the same types package."""
+
+    def __init__(self, path, defines):
+        self.path, self.defines = Path(path).resolve(), defines
+        side = self.path.name.split("_")[0]
+        self.top = f"{side}_eng_top"
+        model = ROOT / "model"
+        self.files = [model / "rv_if.sv", model / f"{self.top}_types_pkg.sv"] \
+            + sorted(self.path.parent.glob(f"{side}_*.sv"))
+        self.text = self.path.read_text()
+
+    def types(self, span, wanted):
+        """{name: (bits, signed)} of the wanted expressions inside `span` of the file, from slang."""
+        c = pyslang.ast.Compilation()
+        head = "".join(f"`define {k} {v}\n" for k, v in self.defines.items())
+        for f in self.files:
+            c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(head + f.read_text(), f.name))
+        got = {}
+        lo, hi = (len((head + self.text[:x]).encode()) for x in span)       # slang counts bytes
+
+        def visit(n):
+            s = getattr(n, "syntax", None)
+            if isinstance(n, pyslang.ast.Expression) and s is not None:
+                r, t = n.sourceRange, " ".join(str(s).split())
+                if n.kind != pyslang.ast.ExpressionKind.Conversion or not n.isImplicit:
+                    if lo <= r.start.offset < hi:
+                        got.setdefault(t, (n.type.bitWidth, n.type.isSigned))
+        for m in top_instance(c, self.top).body:
+            if m.kind == pyslang.ast.SymbolKind.Instance and m.definition.name == self.path.stem:
+                m.body.visit(visit)
+        return Widths({n: got[k] for n, t in wanted.items() if (k := " ".join(t.split())) in got})
+
+    def contract(self, text=None):
+        """What the hang check sees: each module's waits, and each channel's buffering. Derived, never declared."""
+        edit = {self.path.name: lambda _t: text} if text is not None else None
+        comps, chans = load(self.files, self.top, self.defines, edit)
+        waits = {}
+        for i, c in comps.items():
+            for s in (sk := skeleton(c)).sites:
+                waits[f"{i}.{s.name}"] = ("moves " + ", ".join(sorted(f"{p} {d}" for p, d in s.ops)) + "; needs "
+                                          + ", ".join(sorted(f"{p}.{n}" for p, n in s.needs)) + "; after "
+                                          + ", ".join(sorted(str(p or "reset") for p in sk.preds[s.name])))
+        return waits, {n: f"{ch.cap} items" for n, ch in chans.items()}
+
+
+def changes(old, new):
+    return [f"{k}: {old.get(k, 'absent')} -> {new.get(k, 'absent')}" for k in sorted({*old, *new})
+            if old.get(k) != new.get(k)]
+
+
+# ---------------------------------------------------------------- the check
+
+def load_rule(folder):
+    folder = Path(folder)
+    spec = importlib.util.spec_from_file_location("rule_" + folder.name, folder / "rule.py")
+    rule = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rule)
+    rule.name = folder.name
+    rule.before, rule.after = ((folder / f"{x}.sv").read_text().strip() for x in ("before", "after"))
+    return rule
+
+
+def check(rule, design, m, params, say=print):
+    """Check one match. Returns the rewritten file text, or None if refused."""
+    say(f"\n== {rule.name} at {design.path.name}:{m.line}, action {m.action}\n   matched     {' '.join(m.text.split())}")
+    for n, v in m.bind.items():
+        say(f"               ${n} = {' '.join(v.split())}")
+    bad, assumed = [], list(getattr(rule, "ASSUMES", []))
+    site = Site(m, params, {**m.bind, **params}, rule.before, rule.after, design.types((m.start, m.end), m.bind))
+    if hasattr(rule, "bind"):
+        site.bind.update(rule.bind(site))
+
+    for c in rule.conditions(site):
+        mark = {True: "holds", False: "FAILS", None: "UNDECIDED"}[c.ok]
+        say(f"   condition   {mark}: {c.text}" + (f" ({c.why})" if c.why else ""))
+        if c.declared:
+            assumed.append(f"{c.text} (declared, not checked)")
+        if c.ok is not True:
+            bad.append(f"condition {mark.lower()}: {c.text}")
+        if c.ok is False:       # the proof may not even make sense
+            say(f"   REFUSED     {bad[-1]}")
+            return None
+
+    t = time.time()
+    p = rule.prove(site)
+    say(f"   proof       {p.status}, {time.time() - t:.1f} s: {p.what}" + (f" [{p.detail}]" if p.detail else ""))
+    if p.status != PROVED:
+        bad.append(f"proof {p.status}")
+
+    text = design.text[:m.start] + fill(rule.after, site.bind, avoid=design.text) + design.text[m.end:]
+    try:
+        old, new = design.contract(), design.contract(text)
+        for what, a, b in zip(("waits", "buffers"), old, new):
+            diff, claim = changes(a, b), rule.EFFECT[what]
+            say(f"   {what:11} {'unchanged' if not diff else 'CHANGED: ' + '; '.join(diff)}   (rule says: {claim})")
+            if bool(diff) != (claim != "same"):
+                bad.append(f"{what} {'change' if diff else 'do not change'}, but the rule says: {claim}")
+    except (Unsupported, SystemExit) as e:
+        say(f"   waits       not derived: {e}")
+        bad.append("the effect on waits and buffers could not be derived")
+
+    say("   assumed     " + "\n               ".join(assumed + [
+        "this configuration only: " + (", ".join(f"{k}={v}" for k, v in design.defines.items()) or "the defaults"),
+        "slang, yosys and z3 are right, and so is the text matcher"]))
+    say(f"   {'REFUSED     ' + '; '.join(bad) if bad else 'ACCEPTED'}")
+    return None if bad else text
+
+
+def pairs(xs):
+    return {k: int(v) if v.isdigit() else v for k, v in (x.split("=", 1) for x in xs)}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("rule")
+    ap.add_argument("file")
+    ap.add_argument("--at", help="only the match in this action, or on this line")
+    ap.add_argument("--set", nargs="*", default=[], metavar="K=V", help="rule parameters")
+    ap.add_argument("-D", action="append", default=[], metavar="NAME=V", help="a define, such as DW=64")
+    ap.add_argument("-o", help="write the rewritten file (one accepted match)")
+    a = ap.parse_args(argv)
+    rule, design = load_rule(a.rule), Design(a.file, {"RV_BUF": 1, **pairs(a.D)})
+    params = {**getattr(rule, "PARAMS", {}), **pairs(a.set)}
+    ms = [m for m in find(rule.before, design.text) if a.at is None or a.at in (m.action, str(m.line))]
+    print(f"{rule.name}: {rule.TITLE}\n{len(ms)} match{'' if len(ms) == 1 else 'es'} in {design.path.name}")
+    if not ms:
+        return 2
+    if a.o and len(ms) != 1:
+        ap.error("-o needs exactly one match: choose it with --at")
+    if a.o and (ROOT / "model") in Path(a.o).resolve().parents:
+        ap.error("-o must not write into model/: it is the reference")
+    texts = [check(rule, design, m, params) for m in ms]
+    if a.o and texts[0]:
+        Path(a.o).write_text(texts[0])
+        print(f"   written     {a.o}")
+    return 0 if all(texts) else 1
+
+
+if __name__ == "__main__":
+    sys.modules["check"] = sys.modules["__main__"]      # rule.py imports from check
+    sys.exit(main())
