@@ -3,7 +3,8 @@
     python checks/csw/speed.py [rd-32 rd-64 wr-32 wr-64 ..] [--buf N] [--copies N] [--only NAME ..]
 
 Programs: `orig` (verilog-axi's engine with our pins), `rtl-p` and `rtl-g` (our two forms), all three Verilated with -O3, no
-trace, no assertions (our sources need `--timing`: the tasks of `rv_if` wait for the clock); `c-p` and `c-g`, the generated C with -O3. All of them read their input from arrays and
+trace, no assertions (our sources need `--timing`: the tasks of `rv_if` wait for the clock); `c-p` and `c-g`, the generated C with -O3;
+`c-pr` and `c-gr`, the same two in runs, whose pins copy whole spans. All of them read their input from arrays and
 write their output to arrays, both filled or read outside the timed part, and are driven by the simplest loop there is.
 What that costs alone is measured too, in the same program: `bench`, for Verilator the same loop around an empty model with
 the same pins, for C one copy of all items in and out.
@@ -29,10 +30,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 import zuspec.rt.core as rt
 from gform import GDesign
+from gruns import RunDesign
 from pform import CONFIGS, ROOT, Design, config, defines, items, sources
 
 OUT = ROOT / "rundir/csw/speed"
-PROGRAMS = ("orig", "rtl-p", "rtl-g", "c-p", "c-g", "c-pr")     # c-pr: c-p in runs, with room for --room items in the channels of the beats
+PROGRAMS = ("orig", "rtl-p", "rtl-g", "c-p", "c-g", "c-pr", "c-gr")   # c-pr, c-gr: c-p and c-g in runs, with room for --room items in the channels of the beats
 INPUTS = {"long": {}, "short": dict(n=2000, big=False)}
 NO_ZERO = {"wr": dict(zero=0)}      # the original write engine runs away on a transfer of length 0
 
@@ -230,6 +232,34 @@ static inline __attribute__((always_inline)) long loop(const int LEARN, long lef
 static void learn(void) {{ loop(1, 0); }}
 static long pass(long total) {{ return loop(0, total); }}
 """
+# Many clocks per turn: all that fits goes in, each module runs, all that came goes out.
+GR_LOOP = """
+static eng_t t;
+static void begin(void) {{ eng_init(&t); }}
+static inline __attribute__((always_inline)) long loop(const int LEARN) {{
+    (void)LEARN;
+{first}
+    for (int more = 1, moved = 1; more || moved; ) {{
+        moved = 0;
+{pins}
+        more = eng_run(&t);
+{drains}
+    }}
+    return 0; }}
+static void learn(void) {{ loop(1); }}
+static long pass(long total) {{ (void)total; return loop(0); }}
+"""
+# `s`: items side by side in the ring
+GR_FEED = """        for (uint32_t s; i_{k} < n_{k} && (s = {c}_places({x})); ) {{
+            uint32_t e = sizeof(({x})->q) / sizeof(T_{k}), w = ({x})->put & (e - 1);
+            if (s > e - w) s = e - w;
+            if (s > n_{k} - i_{k}) s = n_{k} - i_{k};
+            memcpy(&({x})->q[w], &v_{k}[i_{k}], s * sizeof(T_{k})); i_{k} += s; {c}_pushed({x}, s); moved = 1; }}"""
+GR_DRAIN = """        for (uint32_t s; (s = {c}_items({x})); ) {{
+            uint32_t e = sizeof(({x})->q) / sizeof(T_{k}), w = ({x})->get & (e - 1);
+            if (s > e - w) s = e - w;
+            if (LEARN && i_{k} + s > max_{k}) die("too many items");
+            memcpy(&v_{k}[i_{k}], &({x})->q[w], s * sizeof(T_{k})); i_{k} += s; {c}_popped({x}, s); moved = 1; }}"""
 P_FEED = """static zsp_frame_t *feed_{k}(zsp_timebase_t *tb, zsp_thread_t *th, int idx, va_list *a) {{ (void)a;
     if (!idx) return start(th, feed_{k});
     while (ch_{k}.n < {cap}) {{
@@ -291,6 +321,10 @@ def c_main(kind, design):
                         f'        if ({f}_has({x})) {{ if (LEARN && i_{k} >= max_{k}) die("too many items"); v_{k}[i_{k}++] = *{f}_item({x}); '
                         f"{f}_pop({x}); more = 1; moved++; }}")
         body = G_LOOP.format(first="\n".join(first), pins="\n".join(pins))
+    elif kind == "c-gr":
+        feeds, drains = ([text.format(k=k, c=c.c_name, x=f"&t.c_{ch.name}") for k, ch, c in ends if ch.producer.is_pins == way]
+                         for text, way in ((GR_FEED, True), (GR_DRAIN, False)))
+        body = GR_LOOP.format(first="\n".join(first), pins="\n".join(feeds), drains="\n".join(drains))
     else:
         num, threads = {c.name: k for k, c in enumerate(design.channels)}, []
         body = ('#include "zsp_alloc.h"\nstatic zsp_alloc_t al; static zsp_timebase_t tb; static int learning;\n'
@@ -312,7 +346,7 @@ def build_c(name, kind, design):
     d = OUT / f"{name}-{kind}"
     d.mkdir(parents=True, exist_ok=True)
     (d / "m.c").write_text(c_main(kind, design))
-    run = [] if kind == "c-g" else ["-I", rt.include_dir(), *map(str, rt.source_files())]
+    run = [] if kind in ("c-g", "c-gr") else ["-I", rt.include_dir(), *map(str, rt.source_files())]
     r = subprocess.run(["gcc", "-O3", "-Wall", "-Wno-unused-function", "m.c", *run, "-o", "m", "-lm"], cwd=d, capture_output=True, text=True)
     (d / "build.log").write_text(r.stderr)
     if r.returncode:
@@ -346,14 +380,18 @@ def main():
     ap.add_argument("configs", nargs="*", default=["rd-32", "rd-64", "wr-32", "wr-64"])
     ap.add_argument("--only", nargs="+", choices=PROGRAMS, default=PROGRAMS)
     ap.add_argument("--buf", type=int, default=1, help="items in each buffer (RV_BUF); the G-form needs 2 for a beat in every clock")
-    ap.add_argument("--room", type=int, default=64, help="items in the channels of the beats, for c-pr")
+    ap.add_argument("--room", type=int, default=64, help="items in the channels of the beats, for c-pr and c-gr")
     ap.add_argument("--copies", type=int, default=6)
     ap.add_argument("--ms", type=int, default=60, help="how long each copy repeats the input")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     if set(a.configs) - set(CONFIGS):
         ap.error(f"configurations: {' '.join(CONFIGS)}")
-    designs = {c: {"c-p": Design(c, RV_BUF=a.buf), "c-g": GDesign(c, RV_BUF=a.buf), "c-pr": Design(c, room=a.room, RV_BUF=a.buf)} for c in a.configs}
+    designs = {}
+    for c in a.configs:
+        p = Design(c, RV_BUF=a.buf)
+        designs[c] = {"c-p": p, "c-g": GDesign(c, RV_BUF=a.buf), "c-pr": Design(c, room=a.room, RV_BUF=a.buf),
+                      "c-gr": RunDesign(c, room={b: a.room for b in p.beats}, RV_BUF=a.buf)}
     with ThreadPoolExecutor(2) as ex:
         jobs = [(c, k) for c in a.configs for k in a.only]
         exes = dict(zip(jobs, ex.map(lambda j: build((*j, designs[j[0]], a.buf)), jobs)))
@@ -387,7 +425,7 @@ def main():
                         i = next((i for i, (x, y) in enumerate(zip(v, outs[ref][n])) if x != y), min(len(v), len(outs[ref][n])))
                         print(f"    DIFFERENT: {n}: {k} has {len(v)} items, {ref} {len(outs[ref][n])}; first difference at item {i}")
                         failed = True
-            if clocks.get("c-g", 0) != clocks.get("rtl-g", clocks.get("c-g", 0)):
+            if {"c-g", "rtl-g"} <= set(clocks) and clocks["c-g"] != clocks["rtl-g"]:
                 print(f"    DIFFERENT: c-g needs {clocks['c-g']} clocks, rtl-g {clocks['rtl-g']}")
                 failed = True
     return failed
