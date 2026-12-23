@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 import gform
 from pform import FILL, LOGS, ROOT, Design, arguments, build_rtl, compare, config, items, parse, report, run_c, run_rtl
 from zuspec.be.sw.proc import GformProgram
+from zuspec.be.sw.proc.types import c_ident
 
 OUT = ROOT / "rundir/csw/gruns"
 
@@ -103,15 +104,15 @@ class RunDesign(Design):
     def c_text(self):
         setup, pins, finish, files = self.log_setup("t.c_"), [], [], []
         for ch in self.channels:
-            c, n = self.ctype[ch.name], ch.name
+            c, n = self.ctype[ch.name], c_ident(ch.name)
             if ch.producer.is_pins:
                 files.append(f"static FILE *in_{n};")
-                setup.append(f'    in_{n} = file("{n}", "in", "r");')
+                setup.append(f'    in_{n} = file("{ch.name}", "in", "r");')
                 pins.append(FEED.format(n=n, c=c.c_name, unpack=self.item(self.prog.types.unpack, c, "v")))
-                finish.append(f'    if (fgetc(in_{n}) != EOF) printf("unread {n}\\n");')
+                finish.append(f'    if (fgetc(in_{n}) != EOF) printf("unread {ch.name}\\n");')
             if ch.consumer.is_pins:
                 pins.append(DRAIN.format(n=n, c=c.c_name))
-            finish.append(f'    if ({c.c_name}_items(&t.c_{n})) printf("left {n} %u\\n", {c.c_name}_items(&t.c_{n}));')
+            finish.append(f'    if ({c.c_name}_items(&t.c_{n})) printf("left {ch.name} %u\\n", {c.c_name}_items(&t.c_{n}));')
         setup += [f'    FILL(t.m_{m}, "{m}.in");' for m in self.memories]
         return ("static void on_push(const void *c, const void *item);\n#define ZSP_ON_PUSH on_push\n"
                 "#include <stdio.h>\n#include <stdlib.h>\n"

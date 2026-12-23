@@ -34,6 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import system
 import zuspec.rt.core as rt
+from zuspec.be.sw.proc.types import c_ident
 from gform import GDesign
 from gruns import RunDesign
 from pform import CONFIGS, FILL, ROOT, Design, config, defines, items, sources
@@ -326,13 +327,13 @@ def c_main(kind, design):
     if kind == "c-g":
         pins = []
         for k, ch, c in ends:
-            x, f = f"&t.c_{ch.name}", c.c_name
+            x, f = f"&t.c_{c_ident(ch.name)}", c.c_name
             pins.append(f"        if (i_{k} < n_{k} && {f}_room({x})) {{ {f}_load({x}, v_{k}[i_{k}++]); more = 1; moved++; }}" if ch.producer.is_pins else
                         f'        if ({f}_has({x})) {{ if (LEARN && i_{k} >= max_{k}) die("too many items"); v_{k}[i_{k}++] = *{f}_item({x}); '
                         f"{f}_pop({x}); more = 1; moved++; }}")
         body = G_LOOP.format(fill=fill, first="\n".join(first), pins="\n".join(pins))
     elif kind == "c-gr":
-        feeds, drains = ([text.format(k=k, c=c.c_name, x=f"&t.c_{ch.name}") for k, ch, c in ends if ch.producer.is_pins == way]
+        feeds, drains = ([text.format(k=k, c=c.c_name, x=f"&t.c_{c_ident(ch.name)}") for k, ch, c in ends if ch.producer.is_pins == way]
                          for text, way in ((GR_FEED, True), (GR_DRAIN, False)))
         body = GR_LOOP.format(fill=fill, first="\n".join(first), pins="\n".join(feeds), drains="\n".join(drains))
     else:

@@ -27,16 +27,16 @@ from pathlib import Path
 import pyslang
 import zuspec.rt.core as rt
 from zuspec.be.sw.proc import PformProgram, ProcError, beat_ports
+from zuspec.be.sw.proc.types import c_ident
 from zuspec.fe.sv.channel_mapper import ChannelMapper
 from zuspec.fe.sv.config import SVToZuspecConfig
 from zuspec.fe.sv.error import ErrorReporter
-from zuspec.fe.sv.module_mapper import RV_IF, ModuleMapper
+from zuspec.fe.sv.module_mapper import ModuleMapper
 from zuspec.fe.sv.type_mapper import TypeMapper
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "rundir/csw/pform"
 AW = 32
-SK = pyslang.ast.SymbolKind
 
 
 def pack(*fields):
@@ -275,11 +275,10 @@ class Design:
                 if not e.is_pins:
                     self.ports.setdefault(e.inst, {})[e.port] = ch.name
         comps = {}
-        for m in top.body:
-            if m.kind == SK.Instance and m.name in self.ports and m.definition.name != RV_IF:
-                mm = ModuleMapper(types.map_type)
-                comps[m.name] = mm.map(m)
-                self.check(comps[m.name], mm)
+        for name, m in cm.instances.items():
+            mm = ModuleMapper(types.map_type)
+            comps[name] = mm.map(m)
+            self.check(comps[name], mm)
         self.generate(types.types, comps)
 
     def generate(self, types, comps):
@@ -287,7 +286,7 @@ class Design:
         self.beats = beats = {self.ports[inst][p] for inst, comp in comps.items() for p in beat_ports(comp)}
         self.ctype = {ch.name: self.prog.channel(ch.item_type, max(ch.capacity, self.room if ch.name in beats else 0)) for ch in self.channels}
         for inst, comp in comps.items():
-            self.prog.process(f"eng_{inst}", comp, {p: self.ctype[n] for p, n in self.ports[inst].items()})
+            self.prog.process(f"eng_{c_ident(inst)}", comp, {p: self.ctype[n] for p, n in self.ports[inst].items()})
 
     @staticmethod
     def check(result, mapper):
@@ -303,12 +302,12 @@ class Design:
         return f(c.item, v) if c.item.struct else v
 
     def log_setup(self, prefix):
-        return [f'    logs[{i}].chan = &{prefix}{c.name}; logs[{i}].leaves = {int(c.consumer.is_pins)}; logs[{i}].f = file("{c.name}", "c", "w"); logs[{i}].pack = pack_{c.name};'
+        return [f'    logs[{i}].chan = &{prefix}{c_ident(c.name)}; logs[{i}].leaves = {int(c.consumer.is_pins)}; logs[{i}].f = file("{c.name}", "c", "w"); logs[{i}].pack = pack_{c_ident(c.name)};'
                 for i, c in enumerate(self.channels)]
 
     def packs(self):
         t, ct = self.prog.types, self.ctype
-        return "\n".join(f"static u128 pack_{c.name}(const void *p) {{ const {t.store(ct[c.name].item)} *v = p; "
+        return "\n".join(f"static u128 pack_{c_ident(c.name)}(const void *p) {{ const {t.store(ct[c.name].item)} *v = p; "
                          f"return {self.item(t.pack, ct[c.name], '*v')}; }}" for c in self.channels)
 
     def c_text(self):
@@ -316,23 +315,24 @@ class Design:
         ends, threads = [], []
         setup = self.log_setup("ch_")
         for ch in self.channels:
-            c = ct[ch.name]
+            c, n = ct[ch.name], c_ident(ch.name)
             if ch.producer.is_pins:
-                ends.append(FEED.format(n=ch.name, cap=c.capacity, c=c.c_name, unpack=self.item(t.unpack, c, "v")))
-                setup.append(f'    in_{ch.name} = file("{ch.name}", "in", "r");')
-                threads.append(f"    zsp_timebase_thread_create(&tb, feed_{ch.name}, 0);")
+                ends.append(FEED.format(n=n, cap=c.capacity, c=c.c_name, unpack=self.item(t.unpack, c, "v")))
+                setup.append(f'    in_{n} = file("{ch.name}", "in", "r");')
+                threads.append(f"    zsp_timebase_thread_create(&tb, feed_{n}, 0);")
             if ch.consumer.is_pins:
-                ends.append(DRAIN.format(n=ch.name, c=c.c_name))
-                threads.append(f"    zsp_timebase_thread_create(&tb, drain_{ch.name}, 0);")
+                ends.append(DRAIN.format(n=n, c=c.c_name))
+                threads.append(f"    zsp_timebase_thread_create(&tb, drain_{n}, 0);")
         for inst, ports in self.ports.items():
-            setup.append(f"    eng_{inst}_ports_t p_{inst} = {{" + ", ".join(f".{p} = &ch_{n}" for p, n in ports.items()) + "};")
+            inst = c_ident(inst)
+            setup.append(f"    eng_{inst}_ports_t p_{inst} = {{" + ", ".join(f".{p} = &ch_{c_ident(n)}" for p, n in ports.items()) + "};")
             threads.append(f"    zsp_timebase_thread_create(&tb, eng_{inst}, 0, &p_{inst});")
-        finish = "\n".join(f'    if (ch_{c.name}.n) printf("left {c.name} %u\\n", ch_{c.name}.n);'
-                           + (f'\n    if (fgetc(in_{c.name}) != EOF) printf("unread {c.name}\\n");' if c.producer.is_pins else "")
+        finish = "\n".join(f'    if (ch_{c_ident(c.name)}.n) printf("left {c.name} %u\\n", ch_{c_ident(c.name)}.n);'
+                           + (f'\n    if (fgetc(in_{c_ident(c.name)}) != EOF) printf("unread {c.name}\\n");' if c.producer.is_pins else "")
                            for c in self.channels)
         return ("static void on_push(const void *c, const void *item);\n#define ZSP_ON_PUSH on_push\n"
                 + self.prog.text() + HARNESS.format(
-            channels="\n".join(f"static {ct[c.name].c_name} ch_{c.name};" for c in self.channels), count=len(self.channels),
+            channels="\n".join(f"static {ct[c.name].c_name} ch_{c_ident(c.name)};" for c in self.channels), count=len(self.channels),
             packs=self.packs(), ends="\n".join(ends), setup="\n".join(setup), threads="\n".join(threads), finish=finish))
 
 
@@ -409,7 +409,7 @@ def build_rtl(name, design):
     eng, dw, unal = config(name)
     decl, pins, body, finish = [], [], [], []
     for ch in design.channels:
-        n, w = ch.name, design.width(ch)
+        n, v, w = ch.name, c_ident(ch.name), design.width(ch)
         for e in (ch.producer, ch.consumer):
             if e.is_pins:
                 p = e.pins
@@ -421,8 +421,8 @@ def build_rtl(name, design):
             finish.append(f'      if (dut.{n}.has) $display("left {n}");')
         if ch.consumer.is_pins:
             body.append(f"  always @(posedge clk) {ch.consumer.pins['ready']} <= $urandom_range(99) >= stall;")
-        body.append(f'  int f_{n}; initial f_{n} = $fopen("{n}.rtl", "w");\n'
-                    f'  always @(posedge clk) if (dut.{n}.xfer) $fdisplay(f_{n}, "%h", dut.{n}.data);')
+        body.append(f'  int f_{v}; initial f_{v} = $fopen("{n}.rtl", "w");\n'
+                    f'  always @(posedge clk) if (dut.{n}.xfer) $fdisplay(f_{v}, "%h", dut.{n}.data);')
     body += [f'  initial $readmemh("{m}.in", dut.{m});' for m in eng.get("memories", ())]
     tb = TB.format(decl="\n".join(decl), top=eng["top"], pins="".join(pins), body="\n".join(body),
                    any=" || ".join(f"dut.{c.name}.xfer" for c in design.channels), finish="\n".join(finish))

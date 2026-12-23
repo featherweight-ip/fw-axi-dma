@@ -33,6 +33,7 @@ both sides, seen by the contents or by items that are left. It does not check wh
 
 ```
 python checks/csw/system.py                       # 32 and 64 bits, aligned and `u`, two seeds; 15 s
+python checks/csw/system.py syslev-32 syslev-64u  # the same system made of levels (`rd_sys2_levels.sv`)
 python checks/csw/system.py sys-32 sys-32u --seed 1 --mutants -j 1     # 25 s
 python checks/csw/system.py --seed 1 --runs --mutants   # the C that does many clocks in one call; about 30 s
 python checks/csw/speed.py sys-32 --only rtl-g c-g c-gr --buf 2 --parts   # speed, and which module takes the time; 10 s

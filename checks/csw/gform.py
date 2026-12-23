@@ -29,6 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from pform import AW, FILL, ROOT, Design, arguments, config, defines, once, parse, report, sources
 from zuspec.be.sw.proc import GformProgram
+from zuspec.be.sw.proc.types import c_ident
 
 OUT = ROOT / "rundir/csw/gform"
 
@@ -197,7 +198,7 @@ class GDesign(Design):
     def c_text(self):
         look, pins = [], []
         for k, ch in enumerate(self.channels):
-            c, x = self.ctype[ch.name], f"t.c_{ch.name}"
+            c, x = self.ctype[ch.name], f"t.c_{c_ident(ch.name)}"
             value = (lambda v, c=c: self.prog.types.pack(c.item, v)) if c.item.struct else (lambda v: v)
             look.append(f"    l[{k}].room = {c.c_name}_room(&{x}); l[{k}].has = {c.c_name}_has(&{x});\n"
                         f"    if (l[{k}].has) l[{k}].item = {value(f'*{c.c_name}_item(&{x})')};")

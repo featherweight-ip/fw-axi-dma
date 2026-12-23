@@ -1,5 +1,5 @@
 // Two read engines share one memory: rd_addr, rd_cmd_chan and rd_data twice, then ar_arb2 -> ram_rd -> r_route2.
-// Descriptors, AXIS and status are pins. Flat, with a name for each instance: the front end does not take parts inside parts.
+// Descriptors, AXIS and status are pins. Flat; `rd_sys2_levels.sv` is the same made of levels.
 // Define UNAL for unaligned transfers.
 module rd_sys2
     import rd_eng_top_types_pkg::*;

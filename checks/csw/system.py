@@ -1,8 +1,9 @@
 """Two read engines that share one memory (`model/system/rd_sys2.sv`), as C against its RTL, in every clock and by contents.
 
-    python checks/csw/system.py [sys-32 sys-32u sys-64 sys-64u] [--seed N ..] [--stall N] [--buf N] [--mutants] [--runs [--room N ..]]
+    python checks/csw/system.py [sys-32 sys-32u sys-64 sys-64u syslev-32 syslev-64u] [--seed N ..] [--stall N] [--buf N] [--mutants] [--runs [--room N ..]]
 
 The comparison in every clock is that of `gform.py`: one program with the C and the Verilated RTL, resets in the second pass.
+`syslev-*` is the same system with each engine in a module of its own that has another level inside (`rd_sys2_levels.sv`).
 It would not see a mistake that both sides share, because both come from the same source. So what leaves each channel in the first
 pass is also compared with what this file computes from the descriptors and the memory alone: the bytes that count, `keep`, `last`,
 the ID, `dest` and `user` of each beat, and the status. Not checked here: which channel the arbiter serves first (only that C and RTL agree).
@@ -57,7 +58,10 @@ ENGINES["sys"] = dict(count=count, speed={"long": dict(big=(True, True)), "short
     top="rd_sys2", stimulus=stimulus, memories=["ram.mem"], beats=["r0", "r1", "axis0", "axis1", "mem_r"], files=[
     "rv_if.sv", "rd_eng_top_types_pkg.sv", "system/sys_types_pkg.sv", "pform/rd_addr.sv", "pform/rd_cmd_chan.sv", "pform/rd_data.sv",
     "system/ar_arb2.sv", "system/ram_rd.sv", "system/r_route2.sv", "system/rd_sys2.sv"])
-CONFIGS = [f"sys-{dw}{u}" for dw in (32, 64) for u in ("", "u")]
+# The same made of levels: other files, and the channels to the memory are an array.
+ENGINES["syslev"] = {**ENGINES["sys"], "top": "rd_sys2_levels", "beats": ["r[0]", "r[1]", "axis0", "axis1", "mem_r"],
+                     "files": [*ENGINES["sys"]["files"][:-1], "system/rd_front.sv", "system/rd_engine.sv", "system/rd_sys2_levels.sv"]}
+CONFIGS = [*(f"sys-{dw}{u}" for dw in (32, 64) for u in ("", "u")), "syslev-32", "syslev-64u"]
 
 # (file, pattern, replacement). None may read an item that is not there: the RTL shows random data then, and both sides would differ.
 MUTANTS = {
@@ -165,7 +169,7 @@ def difference(design, rtl, d):
 def in_runs(name, a, seed, n, sub, rtl, edit=None):
     """The C in runs with room ``n``: (its complaints and differences, what is wrong with the contents, counts, items moved)."""
     x = gruns.prepare(name, options(a, seed), sub)
-    design = gruns.RunDesign(name, edit, room={b: n for b in ENGINES["sys"]["beats"]})
+    design = gruns.RunDesign(name, edit, room={b: n for b in config(name)[0]["beats"]})
     why = run_c(x, design, [], seed, a.stall, edit)
     bad, count, moved = difference(design, rtl, x)
     return why + bad, contents(x, *config(name)[1:], "c"), count, moved
