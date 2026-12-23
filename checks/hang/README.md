@@ -105,7 +105,8 @@ Declared, all about the environment: AXI's dependency rules (`axi_depends.yaml`)
 ## Shared parts: several channels, arbiters, splitters, memories
 
 ```
-python checks/hang/share.py [case ...]        # all 9 cases, two at a time, about 2 min; --list; --prove
+python checks/hang/share.py [case ...]        # search: 9 cases, two at a time, about 2 min; --list
+python checks/hang/share.py [case ...] --prove   # proof for any number of clocks; all 12 about 5 min, `c2m1 c1m2` 6 s
 ```
 
 The graph above takes one engine at a time. `share.py` asks the other question: can channels that share memories stop each
@@ -127,11 +128,15 @@ jobs, and then nothing moves. A channel that waits for ever because others alway
 | a read goes to another memory without waiting for earlier data, 1 by 2 | **stop** after 20 clocks |
 | a write goes to another memory without waiting for earlier answers, 1 by 2 | **stop** after 34 clocks |
 
-- **Searched, not proved.** "No stop" holds for the first clocks after reset only, as many as 40 s allow. Two of the margins are thin: 2 by 2 is
-  searched 3 clocks past its planted stop, and 1 by 2 is not searched as far as the 34 clocks of the write bug. `--prove` (any number of clocks)
-  was tried on 2 by 1 and was undecided after 200 s.
-- **Not run:** 8 channels, and 4 channels with several memories.
+- **Proved for any number of clocks** (`--prove`), at the smaller sizes below: 1 by 2, 2 by 1, 2 by 2, 4 by 1, 2 by 4, 8 by 1, 4 by 4 and 8 by 4 (channels by memories). The proof is an
+  induction: `relations.svh` says what is always true between the registers of the parts, for example "beats that a channel waits for = beats of its
+  requests under way + beats on their way back". If all of it holds and nothing has stopped, the same is true one clock later. ABC does it; Yosys' own SAT
+  solver gave the same answer for 2 by 1, 1 by 2 and 2 by 2. Each planted bug breaks a relation (after 4, 6 and 23 clocks), and has no proof.
+- A relation can't hide a stop: it is proved with the rest, never assumed of the design.
+- **Not proved:** the sizes of the source, with bursts of 16 beats (`--full`): 1 by 2 was undecided after 240 s. That larger buffers bring no new way to
+  stop is an argument from the parts (nothing in them depends on the size but the room), not a result.
+- The search needs no relations, and shows a stop as such; it stays as a second, independent check.
 - **Smaller sizes:** bursts of 1 or 2 beats and not up to 16, `burst_hold` for 4 beats, counters of the splitters for 4 beats and 2 bursts, at
-  most 7 beats under way per channel. The text of the parts is changed only there (`SMALL`).
+  most 7 beats under way per channel. The text of the parts is changed only there (`SMALL`, `LOG2`).
 - **Assumed:** that the engines do at least what `channel.sv` says they must. It was written from reading them, and no tool compares the two. Also
-  that `done` is always taken, and that every action of a shared part moves an item on some link (read from the source).
+  that `done` is always taken. That no register changes while no item moves on any link is part of the proof.
