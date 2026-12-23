@@ -1,0 +1,273 @@
+# A DMA subsystem as a C software model: design for review
+
+**Status: accepted on 2026-12-23, all seven recommendations included. Nothing is implemented yet.** The decisions are [at the end](#decisions).
+
+**Question.** Can the engine sources in this repo, in both forms (P-form processes and G-form guarded actions), also become a C model
+that is much faster than RTL simulation, and how large must the design be for that to show?
+
+**Proposal.** Build a multi-channel copy subsystem: 8 DMA channels, 4 RAMs and the interconnect between them. Sizing says a C model
+can be about 6 times faster than Verilator when it works beat by beat, and about 50 times when it works burst by burst. The C runtime
+is ready for this. The C code generator is not, and that is most of the work.
+
+## What we have
+
+| part | state |
+|---|---|
+| Engine sources, P-form and G-form | ready; the same function in both |
+| Front end to Zuspec IR | keeps what we need: blocking `get`/`put` in P-form; named actions, guards and channel calls in G-form |
+| `zuspec-rt-core` scheduler | works: threadless coroutines, 38 of 38 tests pass, 9-20 ns per resume |
+| `zuspec-be-sw` C generator | **cannot take our engines.** Given their IR, three paths report success and emit C without the engine bodies |
+| Interconnect and RAM | only as pin-level Verilog, which the front end does not accept |
+
+What is missing in `zuspec-be-sw`, by importance:
+
+1. No input path for the IR our front end produces (`ProcBlock`, `ApiEndpoint`).
+2. A wait inside `for`, `while` or `if` is miscompiled, mostly without an error. Every P-form engine has one.
+3. No guarded actions. Its clocked path evaluates everything on every clock and copies all state each time.
+4. Values over 64 bits are silently cut to 64. The aligner needs 128 bits when the data is 64 bits wide.
+5. Unsupported constructs become comments in the C, not errors.
+6. Child components are not clocked, and processes do not share one scheduler.
+
+`zuspec-rt-eng` interprets bytecode for test scenarios, so it is not used here. `zuspec-be-sw` carries its own older copy of the scheduler;
+this work uses the one in `zuspec-rt-core`.
+
+## How large, and what to expect
+
+Both sides copy 4 KB blocks between RAMs, with all channels always busy unless noted.
+
+- **RTL:** the unmodified `verilog-axi` DMA, crossbar and RAMs in Verilator at full optimization, no trace, no assertions.
+- **C sketch:** written by hand on the `zuspec-rt-core` scheduler. It moves and checks real data and shares each RAM port between channels.
+
+| channels x RAMs, data width | RTL, MB/s | C beat by beat, MB/s | C burst by burst, MB/s | gain, beat / burst |
+|---|---|---|---|---|
+| 1 x 1, 32 bits | 33 | 80 | 700 | 2.4 / 21 |
+| 2 x 2, 32 bits | 21 | - | - | - |
+| 4 x 2, 32 bits | 12 | 79 | 640 | 6.6 / 53 |
+| **8 x 4, 32 bits** | **11** | **71** | **595** | **6.3 / 53** |
+| 4 x 2, 64 bits | 25 | - | 1350 | - / 55 |
+| 8 x 4, 32 bits, channels pause 5000 cycles between blocks | 4.5 | - | 610 | - / 135 |
+
+- **One channel is too small** to show the benefit well. From 4 channels the gain is steady, and 8 gives margin.
+- **Batching gives most of the gain.** Beat by beat costs about 82 resumes per 16 beats, burst by burst about 7.
+- **Idle time is nearly free in C** and nearly full price in RTL. Real systems are often idle, so this row may matter most.
+
+**The one-channel RTL figure is a best case.** Identical copies of that simulator file ran at 17 to 34 MB/s, depending on where the file landed in the
+processor's cache. The table uses the fast end. At 4 and 8 channels copies differ by up to 13%, which does not change the conclusion.
+
+**Read these as an upper bound.** The sketch is not generated code. It leaves out errors, unaligned data, resets and most AXI fields, and its
+timing is simpler than the RTL's. The machine was also busy with other work. The bench in this repo is not a fair baseline: it runs at
+0.1 million cycles/s, mostly because of its testbench and an unoptimized build.
+
+To repeat: `direnv exec . bench/sizing/run.sh` (the RTL half builds six simulators, a few minutes; `run.sh c` takes seconds; `run.sh rtl "4 2 32 0"` runs one configuration).
+
+## The subsystem
+
+```
+ copy jobs --> [channel 0] --AR/AW/W--> +--------------+ --> [RAM 0]
+ done     <--  [channel 1] <----R/B---- | interconnect | --> [RAM 1]
+               ...                      | (per RAM: an | --> [RAM 2]
+               [channel 7]              |  arbiter)    | --> [RAM 3]
+                                        +--------------+
+```
+
+| block | per | source | form |
+|---|---|---|---|
+| `rd_addr`, `rd_cmd_chan`, `rd_data`, `wr_eng`, `wr_sts` | channel | exists | P and G |
+| `copy_ctl`: a job in, a read and a write descriptor out, both statuses joined into "done" | channel | new, small | P and G |
+| request arbiter (AR; AW with its W burst kept together) | RAM | new | G |
+| response router (R and B back to the channel by ID) | RAM | new | G |
+| RAM read side and write side | RAM | new, small | G |
+
+- **Parameters:** channels 1 to 8, RAMs 1 to 4, data 32 or 64 bits, aligned or unaligned.
+- **New blocks are G-form** because arbitration means "act on whichever input is ready", which `get` cannot express and `has` can.
+- **AXI IDs:** the shell ties them to 0 today. The interconnect adds the channel number, and each channel still sees its own answers in order.
+- **Front end:** a G-form RAM with a memory array and a two-input arbiter both map to IR today (tried). Arrays of channel ports do not, so either
+  the front end learns them or an 8-input arbiter is built from two-input ones. I propose teaching the front end.
+
+## How each form becomes C
+
+Both forms become the same thing: an **activation**, which is a C function with a state struct that runs until it can do no more, then says what it is
+waiting for. They share channels, scheduler and data types.
+
+**P-form.** The process becomes a state machine that resumes at each `get` or `put`, at any depth of loops and branches. A `get` that finds
+an item goes straight on, with no scheduler call.
+
+**G-form.** The form looks like RTL, but it says more, and three facts make it fast:
+
+1. **Sleep.** A guard reads only the module's own state and its channels. If no action fires, nothing can change until a channel does. So the
+   module sleeps on the channels its guards read, instead of being evaluated every clock. In our bench no action fires in 33-58% of
+   the cycles with work in the engine, and never when it is idle.
+2. **Commit only what changed.** All actions of a cycle see the old state. Only a register that one action writes and a later one reads
+   needs a copy; the generator finds these. In our engines two actions rarely fire together (100 times in the bench run, only in `rd_addr`).
+3. **Batch the self-repeating action.** `beat` makes up 94% of the firings in `wr_eng` and over 99% in `rd_data`. When it is certain to fire n times in a row, it
+   becomes a loop of n. It is certain if n items and n places are there, its counter allows n, and no other action can start in between.
+   `checks/hang/skeleton.py` already derives most of these facts, including which actions interfere.
+
+Where fact 3 cannot be shown, that action stays beat by beat, and the generator says so. It never guesses.
+
+## Two timing levels from one source
+
+| level | promise | how it is checked | expected gain at 8 x 4 |
+|---|---|---|---|
+| **cycle** (G-form) | the same action in the same cycle as the RTL of the same source | a trace of every channel, cycle by cycle, against Verilator | about 5 times (estimate) |
+| **burst** (both forms) | the same items in the same order on every channel, same memory, same statuses; time is approximate | channel contents, memory and statuses against Verilator; time error is reported | 20 to 50 times |
+
+The cycle level is what makes the G-form lowering trustworthy: any mistake shows as a first differing cycle. The burst level then has a correct
+reference and removes only timing detail. With several channels, approximate time can change who wins an arbiter. So order is compared per
+channel, and jobs that run together must not write memory that another one uses.
+
+## A third level: transfers as claimed copies
+
+**Can a whole DMA operation be one copy between claimed memory, shared for the source and exclusive for the destination?** For speed, yes.
+For knowledge, not yet: the engines tell us which bytes, but nothing in the model says that nobody else touches them meanwhile.
+
+One activation per job: claim the source shared and the destination exclusive, wait for the computed time, copy once, release, report "done".
+
+### What it buys
+
+Hand-written sketch, 8 channels x 4 RAMs, 32-bit bus timing, with page claims and one simple bandwidth rule per RAM:
+
+| block size | burst level, MB/s | transfer level, MB/s | time per job | gain over burst |
+|---|---|---|---|---|
+| 64 bytes | 595 | 3,400 | 19 ns | 6 |
+| 1 KB | 625 | 30,000 | 35 ns | 48 |
+| 4 KB | 600 | 74,000 | 55 ns | 120 |
+
+This is again an upper bound. All data sits in the processor's cache, and nothing else runs. In a whole system the rest (software, other models) will then
+dominate, so expect far less end to end. The gain is per job, so many small blocks gain least. To repeat: `bench/sizing/run.sh transfer`.
+
+### What we know, and what we don't
+
+| needed fact | today | how to get it |
+|---|---|---|
+| Which bytes a job reads and writes | **in the source:** descriptor address and length (an aligned-only engine rounds the address down) | state it as a function of the descriptor, check it against the AXI addresses |
+| That the engine only copies bytes, unchanged and in order | implicit in the loops | a declared summary, tested against the burst level; a proof can come later |
+| Which read belongs to which write | nowhere: two separate descriptors, joined by a stream | the new `copy_ctl`: one job, both descriptors, equal lengths |
+| When the bytes are taken and given back | only that a status item appears | claim when the job is submitted; release the source at read status, the destination at write status |
+| **That nobody else touches them meanwhile** | **nowhere. AXI does not promise it, and the hardware does not lock** | a rule for the users of the DMA, checked while the model runs |
+| That the target is plain memory | `mmap/` separates `MEM` from `REGS`, but this is not in the IR | put regions into the IR, as `docs/memory-map.md` proposes |
+| How long it takes | only in the lower levels | bandwidth per RAM port and a fixed delay, fitted to the cycle level |
+| What happens on an error | partly: the engine reports it, bytes already moved stay moved | report it and stop; rerun the case with the detailed configuration |
+
+Zuspec already has the words, but not joined up for this. `lock`/`share` claims work on numbered resources, not address ranges. Address claims exist for
+test scenarios, and they place buffers rather than guard running hardware. `DataTypeAddressSpace` is an empty type.
+
+### What to add to the model
+
+1. **Range claims:** `claim(space, base, size, share | exclusive)` and `release`, on an address space whose regions have a kind. This extends the existing
+   `lock`/`share` idea to memory.
+2. **An accelerator module** that replaces the detailed one and says what a whole job does. See [below](#accelerators-chosen-with-config). It takes
+   the place of a separate contract language: the facts in the table above become its code.
+3. **Every other access checks the claims.** A processor write into a claimed source, or a read of a claimed destination, is a conflict. Without this the
+   level can give wrong data silently.
+4. **A shared-bandwidth clock per RAM port,** so jobs that compete slow each other down.
+
+**Use byte ranges for the rule and pages only for speed.** Two buffers can share a page without conflict: with pages alone, that is a false alarm. A page table
+finds the common case quickly; only pages with several owners need the exact ranges.
+
+**A conflict must never just wait.** The hardware would not wait, so waiting would hide a real bug. The model reports the conflict and names both
+parties. This is useful in itself: it finds software that touches a buffer the DMA still owns, which RTL simulation only shows as wrong data, if at all.
+
+### Accelerators, chosen with `config`
+
+An accelerator is a behavioral module with the same name, parameters and ports as the module it replaces, kept in its own library. A SystemVerilog `config`
+picks it, so the design source does not change:
+
+```systemverilog
+// library accel: a whole job is one step (sketch: the mem_if calls do not exist yet)
+module copy_channel #(parameter int ID = 0) (input logic clk, input logic rst,
+    rv_if.cons job, rv_if.prod done,
+    rv_if.prod ar, /* the other AXI channels: unused here */
+    mem_if.user mem);
+  always begin
+    job_t j;  sts_t s;
+    job.get(j);
+    mem.claim(j.src, j.len, SHARE);  mem.claim(j.dst, j.len, EXCLUSIVE);
+    mem.busy(j.src, j.dst, j.len);          // waits: delay + bandwidth, shared with other jobs
+    mem.copy(j.dst, j.src, j.len);
+    mem.release(j.src, j.len);  mem.release(j.dst, j.len);
+    s.tag = j.tag;  s.error = 0;
+    done.put(s);
+  end
+endmodule
+
+config fast;  design work.copy_system;  default liblist work;  cell copy_channel use accel.copy_channel;  endconfig
+```
+
+**The form is P-form plus a memory port.** The same generator handles it, and only the few `mem` operations are new, in the runtime. It is just as
+useful for blocks without a detailed version yet.
+
+**Where to cut.** The unit is `copy_channel`: `copy_ctl` and the five engine modules of one channel. An accelerator must keep the ports of what it replaces, and a module that has only AXI ports can reach memory only through the
+bus, which is the cost we want to skip. So the storage moves out of the RAM blocks into one shared `mem` object, which also holds the claims and the bandwidth clocks.
+The detailed RAM blocks use it too, and check claims there. Fast and detailed channels can then run side by side on the same memory. The alternative, replacing
+the whole subsystem at once, is simpler but all or nothing.
+
+**What this changes.** The choice is made when the model is built, not per job. A job the accelerator cannot do (overlapping ranges, a register target, an error)
+is reported and the run stops; rerun that case with the detailed configuration. An accelerator could hand such jobs to a detailed channel inside it, but
+the inner one needs another module name, or the `config` replaces it as well, without end.
+
+**An accelerator is written by hand, so it can be wrong.** Each one comes with a check that runs the same jobs on both versions and compares memory and
+statuses at every "done", with its timing error reported. The promise is weaker than at burst level: nothing on the AXI channels can be compared.
+
+**Tool support (tried on a two-channel example):**
+
+| `config` rule | slang (our front end's parser) | Verilator 5.055 (pinned) |
+|---|---|---|
+| `cell m use accel.m` | works | works |
+| `cell m use other_name` | works | **ignored without a message;** works with a library name in front |
+| `instance top.ch1.u use accel.m` | works | **wrong: also replaces the other instance** |
+| `... liblist accel work` | works | **ignored without a message** |
+| `instance top.ch[1].u ...` | not in the language | not in the language |
+
+- **Use `cell ... use library.module` only.** It is the one form both tools agree on.
+- **To mix levels by channel,** a path cannot name one element of a generate loop, so the top must be written with separately named instances. That works in slang only,
+  which is enough for the C model.
+- **Every run prints which modules were chosen,** because a wrong choice is otherwise silent.
+- Our front end does not take a `config` or libraries yet; it builds from a plain list of files.
+
+## Where the code goes
+
+- **`zuspec-be-sw`:** a new path from `ProcBlock` to C beside the existing ones, on the `zuspec-rt-core` scheduler. It refuses what it does not
+  support, with the source line. Extending the present coroutine path would mean replacing its core anyway.
+- **`zuspec-ir-core`:** channel capacity, which the IR lacks today, and the action analysis, moved out of `checks/hang` so that other backends can use it.
+- **`zuspec-fe-sv`:** arrays of channel ports; for the third level, `config`, libraries and the `mem` port.
+- **This repo:** the new blocks, the subsystem top, the comparison bench and the measurements.
+
+This path starts from Zuspec IR and does not touch any synthesis engine.
+
+## Steps, each with a check that can stop the work
+
+| # | step | done when |
+|---|---|---|
+| 1 | P-form read engine to C, beat by beat | contents equal the RTL's, aligned and unaligned, 32 and 64 bits |
+| 2 | G-form read engine to C, cycle level | every channel equal in every cycle, with random stalls |
+| 3 | Both on the write engine | the same checks; no change to the generator that is special to one engine |
+| 4 | Batching, both forms | contents unchanged. **Stop and review if one engine gains less than 10 times over Verilator** (the sketch's one channel: 21), taking the best of several copies of the simulator |
+| 5 | New blocks and the subsystem, in Verilator and in C | same memory and statuses for 1, 2, 4 and 8 channels |
+| 6 | Transfer level: shared `mem` object with range claims, an accelerator for the copy channel, chosen by `config` | same memory and statuses as burst level at every "done"; planted conflicts are all reported |
+| 7 | Measure | the table above with generated code. **Goal: 20 times at 8 x 4, burst level** |
+
+Speed is always compared with an optimized Verilator build, both of the same source and of the `verilog-axi` original.
+
+## Main risks
+
+- **Generated code may be much slower than the sketch,** through struct copies, wide values and small calls. Step 4 finds out before the interconnect is written.
+- **Batching may be provable for fewer actions than hoped.** `beat` in `wr_eng` can stop early on `tlast`, so its n depends on data. It may have to stop at the
+  first `tlast` in the waiting items.
+- **Cycle accuracy depends on `rv_if` details:** both ends hold a buffer, and items are seen a cycle later. The C channel must copy this exactly.
+- **A Verilator model of our own interconnect may be faster than `verilog-axi`'s crossbar,** which would reduce the gain. Step 5 shows it.
+
+## Decisions
+
+Each was accepted as recommended.
+
+1. **Size:** 8 channels by 4 RAMs, with 1 to 8 channels as the sweep? *Recommended: yes.*
+2. **Interconnect:** write our own in G-form, or model the `verilog-axi` crossbar by hand in C? *Recommended: our own.* Then everything in the
+   C model is generated from source, and arbitration tests G-form well. `verilog-axi` stays as the outside reference.
+3. **Timing levels:** both, with cycle level first for G-form? *Recommended: both.* Burst level alone is less work, but errors would be much harder to find.
+4. **Generator:** a new path in `zuspec-be-sw`, leaving the existing ones alone? *Recommended: yes.*
+5. **Transfer level:** add it as step 6, with range claims as a general Zuspec feature and not a DMA special? *Recommended: yes,* after burst level, which is its
+   reference.
+6. **Conflicts:** report and stop, as above? *Recommended: yes.*
+7. **Accelerators:** one copy channel is the unit that gets replaced, with storage in a shared `mem` object? *Recommended: yes.* Replacing the whole subsystem is
+   less work, but fast and detailed channels could not be mixed.
