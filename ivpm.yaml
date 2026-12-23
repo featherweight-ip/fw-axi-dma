@@ -84,6 +84,15 @@ package:
       url: https://github.com/zuspec/zuspec-fe-sv.git
       branch: main
       deps: skip
+    - name: zuspec-be-sw
+      url: https://github.com/zuspec/zuspec-be-sw.git
+      dep-set: default-dev
+    - name: zuspec-rt-core
+      url: https://github.com/zuspec/zuspec-rt-core.git
+      dep-set: default-dev
+    - name: zuspec-rt-eng
+      url: https://github.com/zuspec/zuspec-rt-eng.git
+      dep-set: default-dev
     - name: zuspec-synth
       description: Lowering, equivalence proofs and the solver interface (dv-solve).
       url: https://github.com/zuspec/zuspec-synth.git
