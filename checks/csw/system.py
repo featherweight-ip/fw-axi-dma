@@ -57,7 +57,7 @@ def count(stim, dw):
 
 ENGINES["sys"] = dict(count=count, speed={"long": dict(big=(True, True)), "short": dict(n=2000, big=(False, False))},    # for `speed.py`
     top="rd_sys2", stimulus=stimulus, memories=["ram.mem"], beats=["r0", "r1", "axis0", "axis1", "mem_r"], files=[
-    "rv_if.sv", "rd_eng_top_types_pkg.sv", "system/sys_types_pkg.sv", "pform/rd_addr.sv", "pform/rd_cmd_chan.sv", "pform/rd_data.sv",
+    "rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv", "pform/rd_addr.sv", "pform/rd_cmd_chan.sv", "pform/rd_data.sv",
     "system/ar_arb2.sv", "system/ram_rd.sv", "system/r_route2.sv", "system/rd_sys2.sv"])
 # The same made of levels: other files, and the channels to the memory are an array.
 ENGINES["syslev"] = {**ENGINES["sys"], "top": "rd_sys2_levels", "beats": ["r[0]", "r[1]", "axis0", "axis1", "mem_r"],
@@ -91,7 +91,7 @@ def planted_in(name, m):
 RUN_MUTANTS = {
     "arbiter-new-last": ("C", r"(?s)const uint8_t o_last = s->last;(.*?)    \} while \(fired", r"\n#define o_last s->last\n\g<1>\n#undef o_last\n    } while (fired"),
 }
-SHARED = ("mem_ar", "mem_r")        # channels with items of both engines; the number of the engine is on top
+SHARED = ("mem_ar", "mem_r", "mem_aw", "mem_b")        # channels with items of both engines; the number of the engine is on top
 
 
 def split(v, widths):
@@ -163,13 +163,16 @@ def plant(m, a, shared):
     return name, None, False
 
 
-def difference(design, rtl, d):
-    """What each channel shows of the first difference, the counts, and the items of `mem_ar` at another place."""
+def difference(design, rtl, d, mixed=()):
+    """What each channel shows of the first difference, the counts, and the items of `mem_ar` at another place.
+    Channels in ``mixed`` carry items of several sources without a number: they are only counted."""
     bad, count = [], {}
     c = {ch.name: items(d / f"{ch.name}.c") for ch in design.channels}
     for ch in design.channels:
         a, b, w = rtl[ch.name], c[ch.name], design.width(ch) - 3
         count[ch.name] = len(a)
+        if ch.name in mixed:
+            continue
         parts = [(f" of engine {e}", [x for x in a if x >> w == e], [x for x in b if x >> w == e]) for e in range(8)] if ch.name in SHARED else [("", a, b)]
         if not all(x for _, x, _ in parts[:2]):
             bad.append(f"{ch.name}: no items at all: nothing was compared")

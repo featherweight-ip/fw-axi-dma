@@ -1,11 +1,11 @@
-// Read-data router, one memory to N channels (N = 1 to 8), G-form on the library rv_if: each beat goes to the channel its ID names,
-// without the ID. Output k is channel FIRST + k. A beat waits for its own channel, and those behind it wait too.
+// Router for read data and for write answers (B), one memory to N channels (N = 1 to 8), G-form on the library rv_if: each item goes to the channel its ID names,
+// without the ID. Output k is channel FIRST + k. An item waits for its own channel, and those behind it wait too.
 // Each output has its action written out, as in ar_arb.
 module r_route #(parameter int N = 8, parameter int FIRST = 0) (
     input logic clk,
     input logic rst,
-    rv_if.cons  i,       // sys_r_t
-    rv_if.prod  o [N]    // rd_r_t
+    rv_if.cons  i,       // sys_r_t or sys_b_t
+    rv_if.prod  o [N]    // rd_r_t or wr_b_t
 );
     import sys_types_pkg::*;
 

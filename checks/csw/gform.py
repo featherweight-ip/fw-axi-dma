@@ -144,8 +144,8 @@ int main(int argc, char **argv) {{
             if (in[k] && rst) valid[k] = 0;
             if (in[k] && !rst && !valid[k] && !end[k] && rnd(100) >= rate[k]) {{ valid[k] = next(f[k], &data[k]); end[k] = !valid[k]; }}
             if (out[k]) ready[k] = rnd(100) >= rate[k]; }}
-        uint32_t vv = 0, rr = 0;
-        for (int k = 0; k < N; k++) {{ vv |= (uint32_t)valid[k] << k; rr |= (uint32_t)ready[k] << k; }}
+        uint64_t vv = 0, rr = 0;
+        for (int k = 0; k < N; k++) {{ vv |= (uint64_t)valid[k] << k; rr |= (uint64_t)ready[k] << k; }}
         d.clk = 0; d.rst = rst; d.p_valid = vv; d.p_ready = rr;
 {drive}
         d.eval();
@@ -221,6 +221,7 @@ def build_rtl(name, design, buf, edit=None):
     """The folder with the Verilated engine and the object file of the program around it. ``edit``: a bug planted in a source."""
     eng, dw, unal = config(name)
     chans, n = design.channels, len(design.channels)
+    assert n <= 64, "the pins of more than 64 channels do not fit in one word"
     decl, body, conn, drive, show = [], [], "", [], []
     for k, ch in enumerate(chans):
         i, w, pins = ch.name, design.width(ch), (ch.producer.is_pins, ch.consumer.is_pins)
