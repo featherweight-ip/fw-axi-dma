@@ -39,6 +39,9 @@ What follows from this:
 The contract is the written meaning of the framework: what a channel, an action, a claim and an exchange of parts guarantee. The toolchain may rely on that and nothing
 else, and the framework must not depend on the toolchain.
 
+The framework's home is `fw-hdl-spec`: the module form becomes a second form beside the classes, with one meaning of `get`/`put`. `rv_if` moves there after the
+step 4 review and before step 5. How this relates to earlier work: [prior-art.md](prior-art.md).
+
 ## What we have
 
 | part | state |
