@@ -209,19 +209,21 @@ the inner one needs another module name, or the `config` replaces it as well, wi
 **An accelerator is written by hand, so it can be wrong.** Each one comes with a check that runs the same jobs on both versions and compares memory and
 statuses at every "done", with its timing error reported. The promise is weaker than at burst level: nothing on the AXI channels can be compared.
 
-**Tool support (tried on a two-channel example):**
+**Tool support.** Verilator has supported `config` since issue #5891, including as `--top`. Tried on small examples with the pinned 5.055, `-Wall` on:
 
-| `config` rule | slang (our front end's parser) | Verilator 5.055 (pinned) |
+| `config` rule | slang (our front end's parser) | Verilator 5.055 |
 |---|---|---|
 | `cell m use accel.m` | works | works |
-| `cell m use other_name` | works | **ignored without a message;** works with a library name in front |
-| `instance top.ch1.u use accel.m` | works | **wrong: also replaces the other instance** |
-| `... liblist accel work` | works | **ignored without a message** |
+| `default liblist accel work` | works | works |
+| `cell m liblist accel work` | not tried | works |
+| `instance top.u1 use accel.m` | works | works, **unless the module around the instance is used more than once: then it replaces all of them, without a message** |
+| `instance ... liblist accel work` | works | **ignored without a message** |
+| `cell m use other_name`, no library named | works | **ignored without a message** |
 | `instance top.ch[1].u ...` | not in the language | not in the language |
 
-- **Use `cell ... use library.module` only.** It is the one form both tools agree on.
-- **To mix levels by channel,** a path cannot name one element of a generate loop, so the top must be written with separately named instances. That works in slang only,
-  which is enough for the C model.
+- **Put accelerators in their own library, and select with `use library.module`.** For all channels, use `cell`.
+- **To mix levels by channel,** use `instance`, with the channels as separately named instances directly in the top. A path cannot name one element of a generate
+  loop.
 - **Every run prints which modules were chosen,** because a wrong choice is otherwise silent.
 - Our front end does not take a `config` or libraries yet; it builds from a plain list of files.
 
