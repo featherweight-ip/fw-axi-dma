@@ -10,7 +10,7 @@ small (safe with quick short reads, and without 17b: least area at the clock per
 fast (small with 17b: a shorter period for more area),
 flag (small with 16c: "nothing left" of a counter kept as a register).
 lead-<entry> is lead without that entry, such as lead-wr_eng.aw=0s or lead-17a.
-safe+<port>=<depth> is safe with another buffer at that port, such as safe+rd_addr.cmd=1p.
+safe+<port>=<depth> is safe with another buffer at that port, such as safe+rd_addr.cmd=1p; several can follow each other.
 A lowered engine is kept and reused while its sources, options and the lowering tools are the same.
 To try other versions of the tools, set IVPM_PACKAGES to a folder like packages/ with those versions in it.
 Output: rundir/ppa/lower/<variant>-dw<n>[u]-aw<n>/{rd,wr}/, with the modules in the order of files.f."""
@@ -18,6 +18,7 @@ import argparse
 import functools
 import hashlib
 import os
+import re
 import shutil
 import sys
 import time
@@ -56,12 +57,14 @@ def options(side, opts):
 
 def variant_of(name):
     """(form, options) of a variant's name."""
-    name, _, add = name.partition("+")
+    name, *adds = re.split(r"\+(?=\w+\.\w+=)", name)     # not the + inside a depth, such as 0h:len+id
+    if "+" in name:
+        raise ValueError(f"{name}: what follows + is not <module>.<port>=<depth>")
     base, _, drop = name.partition("-")
     form, opts = VARIANTS[base]
-    if add:     # the last entry of a port counts
-        if add.split(".")[0] not in sum(MODS.values(), ()) or "=" not in add:
-            raise ValueError(f"{add} is not <module>.<port>=<depth>")
+    for add in adds:     # the last entry of a port counts
+        if add.split(".")[0] not in sum(MODS.values(), ()):
+            raise ValueError(f"{add}: no such module")
         opts = {**opts, "run_port_depth": ";".join(x for x in (opts.get("run_port_depth"), add) if x)}
     if not drop:
         return form, opts
