@@ -75,10 +75,22 @@ MUTANTS = {
     "store-outside": ("ram.sv", r"if \(!wr_none\) mem", "if (!wr_none || w.item.last) mem"),
 }
 
+# For `--pform`: the same bugs in the P-form files.
+PFORM_MUTANTS = {
+    "job-lengths": ("copy_start.sv", r"w\.len  = j\.len", "w.len  = j.len == 5 ? 20'd4 : j.len"),
+    "job-swapped": ("copy_start.sv", r"r\.addr = j\.src", "r.addr = j.len[7:0] == 9 ? j.dst : j.src"),
+    "job-none": ("copy_start.sv", r"(?s)e\.none = j\.len == 0;(.*?)if \(j\.len != 0\)", r"e.none = j.len < 2;\g<1>if (j.len >= 2)"),
+    "done-read-error": ("copy_done.sv", r"r\.error != 0 \? r\.error : w\.error", "w.error"),
+    "done-write-error": ("copy_done.sv", r": w\.error", ": 4'd0"),
+    "done-order": ("copy_done.sv", r"r\.error != 0 \? r\.error : w\.error", "w.error != 0 ? w.error : r.error"),
+}
+
+# `pform/` is the form that was asked for. The two pass-through blocks are always the G-form ones: the others are slots on pins,
+# made for a channel without a buffer on that side (as in `rd_eng_top`), and here every channel has both buffers.
 ENGINES["copy"] = dict(
-    top="copy_sys1", stimulus=stimulus, contents=contents, mutants=MUTANTS, memories=["mem.mem"], channels=1,
+    top="copy_sys1", stimulus=stimulus, contents=contents, mutants=MUTANTS, pform_mutants=PFORM_MUTANTS, memories=["mem.mem"], channels=1,
     beats=["ch0.data", "r[0]", "w[0]", "mem_r", "mem_w"],
     files=["rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv",
-           "pform/rd_addr.sv", "pform/rd_cmd_chan.sv", "pform/rd_data.sv", "pform/wr_eng.sv", "pform/wr_sts_chan.sv", "pform/wr_sts.sv",
+           "pform/rd_addr.sv", "gform/rd_cmd_chan.sv", "pform/rd_data.sv", "pform/wr_eng.sv", "gform/wr_sts_chan.sv", "pform/wr_sts.sv",
            "pform/copy_start.sv", "pform/copy_done.sv", "system/rd_front.sv", "system/rd_engine.sv", "system/wr_engine.sv",
            "system/copy_ctl.sv", "system/copy_channel.sv", "system/ar_arb.sv", "system/aw_arb.sv", "system/r_route.sv", "system/ram.sv", "system/copy_sys1.sv"])

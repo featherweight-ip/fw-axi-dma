@@ -428,7 +428,8 @@ DRIVE = """  int in_{v}; bit end_{v}; bit [{w}-1:0] v_{v};
     end"""
 
 
-def build_rtl(name, design):
+def build_rtl(name, design, edit=None):
+    """The simulator with the sources in ``design.form``. ``edit``: a bug planted in one of them."""
     eng, dw, unal = config(name)
     decl, pins, body, finish = [], [], [], []
     for ch in design.channels:
@@ -451,19 +452,26 @@ def build_rtl(name, design):
     tb = TB.format(decl="\n".join(decl), top=eng["top"], pins="".join(pins), body="\n".join(body),
                    any=" || ".join(f"dut.{c.name}.xfer" for c in design.channels), finish="\n".join(finish))
     files = sources(eng, design.form)
+    text = {f: once(edit[1], edit[2], f.read_text(), f.name) if edit and edit[0] == f.name else f.read_text() for f in files}
     ver = subprocess.run(["verilator", "--version"], capture_output=True, text=True, check=True).stdout
-    key = hashlib.sha256("\0".join([ver, tb, *(f.read_text() for f in files)]).encode()).hexdigest()[:12]
+    key = hashlib.sha256("\0".join([ver, tb, "one driver", *text.values()]).encode()).hexdigest()[:12]
     d = OUT / f"verilator-{name}-{key}"
     if not (d / "ok").exists():
         d.mkdir(parents=True, exist_ok=True)
         (d / "tb.sv").write_text(tb)
-        r = subprocess.run(["verilator", "--binary", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style", "-Wno-MULTIDRIVEN",
+        if edit:
+            (d / edit[0]).write_text(next(text[f] for f in files if f.name == edit[0]))
+            files = [d / f.name if f.name == edit[0] else f for f in files]
+        r = subprocess.run(["verilator", "--binary", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style", "-Wwarn-MULTIDRIVEN",
                             "-CFLAGS", "-O1", "-j", "1", "--Mdir", str(d / "obj"), "-o", "simv",
                             *(f"-D{k}={v}" for k, v in defines(dw, unal).items()), *map(str, files), str(d / "tb.sv"),
                             "--top-module", "tb"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         (d / "build.log").write_text(r.stdout)
         if r.returncode:
             raise SystemExit(f"Verilator: {d}/build.log\n" + "\n".join(r.stdout.splitlines()[-8:]))
+        twice = [x for x in r.stdout.splitlines() if "MULTIDRIVEN" in x]
+        if twice:           # as when a block that wants pins gets a channel with a buffer
+            raise SystemExit(f"Verilator: {d}/build.log\n{twice[0]}")
         (d / "ok").touch()
     return d / "obj/simv"
 

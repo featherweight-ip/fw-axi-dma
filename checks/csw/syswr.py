@@ -82,5 +82,5 @@ MUTANTS = {
 
 ENGINES["syswr"] = dict(
     top="wr_sys2", stimulus=stimulus, contents=contents, mutants=MUTANTS, memories=["ram.mem"], beats=["axis0", "axis1", "w[0]", "w[1]", "mem_w"], mixed=["mem_w"],
-    files=["rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv", "pform/wr_eng.sv", "pform/wr_sts_chan.sv", "pform/wr_sts.sv",
+    files=["rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv", "pform/wr_eng.sv", "gform/wr_sts_chan.sv", "pform/wr_sts.sv",
            "system/wr_engine.sv", "system/aw_arb.sv", "system/ram_wr.sv", "system/r_route.sv", "system/wr_sys2.sv"])

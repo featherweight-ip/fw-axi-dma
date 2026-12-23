@@ -1,6 +1,6 @@
 """Two read engines that share one memory (`model/system/rd_sys2.sv`), as C against its RTL, in every clock and by contents.
 
-    python checks/csw/system.py [sys-32 sys-32u sys-64 sys-64u syslev-32 syslev-64u syswr-32 syswr-64u copy-32 copy-32u copy-64 copy-64u] [--seed N ..] [--stall N] [--buf N] [--mutants] [--runs [--room N ..]]
+    python checks/csw/system.py [sys-32 sys-32u sys-64 sys-64u syslev-32 syslev-64u syswr-32 syswr-64u copy-32 copy-32u copy-64 copy-64u] [--seed N ..] [--stall N] [--buf N] [--mutants] [--runs [--room N ..] | --pform]
 
 The comparison in every clock is that of `gform.py`: one program with the C and the Verilated RTL, resets in the second pass.
 `syslev-*` is the same system with each engine in a module of its own that has another level inside, and an arbiter
@@ -18,7 +18,11 @@ items that are left) can show. Output: `rundir/csw/gform/sys-*`.
 choose in another order than the RTL, and both are right. So the items of each channel are compared in their order, those in the two
 channels that both engines share (`mem_ar`, `mem_r`) for each engine on its own; and the contents as above. How many
 items of `mem_ar` stand at another place than in the RTL is shown as `moved`. `--mutants` then plants bugs in the C only, and both the
-comparison and the contents must show each (those of the arbiter's own state: one of them). Output: `rundir/csw/gruns/sys-*`."""
+comparison and the contents must show each (those of the arbiter's own state: one of them). Output: `rundir/csw/gruns/sys-*`.
+
+`--pform`: no C. The RTL with the P-form of every block that has one (engines, copy control; the arbiters and memories have one form only)
+against the RTL with the G-form: the items of each channel in their order, as with `--runs`, the memory at the end, and the contents.
+Not the clocks: the two forms take different ones. `--mutants` plants bugs in the P-form of the copy control (`copy-*` only)."""
 import argparse
 import random
 import shutil
@@ -61,7 +65,7 @@ def count(stim, dw):
 
 ENGINES["sys"] = dict(count=count, speed={"long": dict(big=(True, True)), "short": dict(n=2000, big=(False, False))},    # for `speed.py`
     top="rd_sys2", stimulus=stimulus, memories=["ram.mem"], beats=["r0", "r1", "axis0", "axis1", "mem_r"], files=[
-    "rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv", "pform/rd_addr.sv", "pform/rd_cmd_chan.sv", "pform/rd_data.sv",
+    "rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv", "pform/rd_addr.sv", "gform/rd_cmd_chan.sv", "pform/rd_data.sv",
     "system/ar_arb2.sv", "system/ram_rd.sv", "system/r_route2.sv", "system/rd_sys2.sv"])
 # The same made of levels: other files, and the channels to the memory are an array.
 ENGINES["syslev"] = {**ENGINES["sys"], "top": "rd_sys2_levels", "beats": ["r[0]", "r[1]", "axis0", "axis1", "mem_r"],
@@ -175,11 +179,12 @@ def plant(m, a, shared):
     return name, None, False
 
 
-def difference(design, rtl, d, mixed=(), engines=2):
+def difference(design, rtl, d, mixed=(), engines=2, ext="c", who="C"):
     """What each channel shows of the first difference, the counts, and the items of `mem_ar` at another place.
+    ``ext`` and ``who``: the files in ``d`` with the other side's items, and its name.
     Channels in ``mixed`` carry items of several sources without a number: they are only counted."""
     bad, count = [], {}
-    c = {ch.name: items(d / f"{ch.name}.c") for ch in design.channels}
+    c = {ch.name: items(d / f"{ch.name}.{ext}") for ch in design.channels}
     for ch in design.channels:
         a, b, w = rtl[ch.name], c[ch.name], design.width(ch) - 3
         count[ch.name] = len(a)
@@ -192,13 +197,13 @@ def difference(design, rtl, d, mixed=(), engines=2):
             if x != y:
                 i = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
                 show = lambda s: f"{s[i]:x}" if i < len(s) else "nothing"
-                bad.append(f"{ch.name}: item {i}{of}: RTL {show(x)}, C {show(y)} ({len(x)} and {len(y)} items)")
+                bad.append(f"{ch.name}: item {i}{of}: RTL {show(x)}, {who} {show(y)} ({len(x)} and {len(y)} items)")
     for m in design.memories:
-        end = d / f"{m}.c"
+        end = d / f"{m}.{ext}"
         if not end.exists():
-            bad.append(f"{m}: the C stopped before the end and wrote no memory")
+            bad.append(f"{m}: the {who} stopped before the end and wrote no memory")
         elif m in rtl and rtl[m] != items(end):
-            bad.append(f"{m}: at the end the C holds something else than the RTL")
+            bad.append(f"{m}: at the end the {who} holds something else than the RTL")
     first = "mem_ar" if "mem_ar" in c else "mem_aw"
     return bad, count, sum(x != y for x, y in zip(rtl[first], c[first]))
 
@@ -261,6 +266,57 @@ def main_runs(a):
     return failed
 
 
+def in_pform(name, a, seed, sub, rtl, edit=None):
+    """The P-form RTL: (its complaints and differences from the G-form RTL, what is wrong with the contents, counts)."""
+    x = gruns.prepare(name, options(a, seed), sub)
+    design = gruns.RunDesign(name, room={})         # the channels of the G-form: outside the blocks both have the same
+    design.form = "pform"
+    why = run_rtl(x, pform.build_rtl(name, design, edit), seed, a.stall)
+    eng = config(name)[0]
+    bad, count, _ = difference(design, rtl, x, eng.get("mixed", ()), eng.get("channels", 2), "rtl", "P-form")
+    return why + bad, wrong_in(x, name, "rtl"), count
+
+
+def check_pform(name, a, seed):
+    t0 = time.time()
+    bad, rtl = rtl_items(name, a, seed, True)
+    diff, wrong, count = in_pform(name, a, seed, "pform", rtl)
+    return bad + [f"P-form: {x}" for x in diff + wrong], count, {}, time.time() - t0
+
+
+def plant_pform(m, a):
+    seed, seen = a.seed[0], []
+    for name in a.configs:
+        edit = config(name)[0].get("pform_mutants", {}).get(m)
+        if edit:
+            _, rtl = rtl_items(name, a, seed, False)
+            diff, wrong, _ = in_pform(name, a, seed, f"pform-{m}", rtl, edit)
+            if diff and wrong:
+                return f"caught in {name}: {diff[0].strip()[:110]}; {wrong[0][:80]}"
+            seen += diff[:1] + wrong[:1]
+    return "NOT CAUGHT" + (f" by both: {seen[0]}" if seen else "")
+
+
+def main_pform(a):
+    for d in (gruns.OUT, pform.OUT):
+        d.mkdir(parents=True, exist_ok=True)
+    forms = [(c, form) for c in a.configs for form in ("gform", "pform")]
+
+    def build(c, form):
+        design = gruns.RunDesign(c, room={})
+        design.form = form
+        pform.build_rtl(c, design)
+
+    with ThreadPoolExecutor(a.j) as ex:
+        list(ex.map(lambda x: build(*x), forms))
+        failed = report([(f"{c} P-form seed {s}", ex.submit(check_pform, c, a, s)) for c in a.configs for s in a.seed])
+        bugs = dict.fromkeys(m for c in a.configs for m in config(c)[0].get("pform_mutants", ())) if a.mutants else ()
+        for m, f in [(m, ex.submit(plant_pform, m, a)) for m in bugs]:
+            print(f"planted {m}: {f.result()}")
+            failed |= f.result().startswith("NOT")
+    return failed
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("configs", nargs="*", default=ALL)
@@ -269,13 +325,18 @@ def main():
     ap.add_argument("--buf", type=int, default=1, help="items in each buffer (RV_BUF)")
     ap.add_argument("--mutants", action="store_true")
     ap.add_argument("--runs", action="store_true", help="the C that does many clocks in one call")
+    ap.add_argument("--pform", action="store_true", help="the P-form RTL against the G-form RTL; no C")
     ap.add_argument("--room", type=int, nargs="+", default=[0, 64], help="with --runs: items in the channels of the beats; 0: as in the RTL")
     ap.add_argument("-j", type=int, default=2)
     a = ap.parse_args()
     if set(a.configs) - set(ALL):
         ap.error(f"configurations: {' '.join(ALL)}")
+    if a.runs and a.pform:
+        ap.error("--runs or --pform, not both")
     if a.runs:
         return main_runs(a)
+    if a.pform:
+        return main_pform(a)
     gform.OUT.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(a.j) as ex:
         # One build for each configuration first: two seeds must not build in the same folder.

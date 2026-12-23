@@ -35,12 +35,17 @@ memory at the end and each status are compared with what the jobs and frames say
 `copy-*` are one copy channel (`model/system/copy_channel.sv`: `copy_ctl` and both engines) on a memory that it reads and writes: jobs in,
 `done` out, memory and each `done` compared with what the jobs say (`syscopy.py`). Sources and destinations are in different halves,
 since jobs that are under way together must not overlap.
+`--pform` runs no C: it compares the RTL with P-form engines and P-form copy control against the G-form RTL, for all of these systems. The
+items of each channel, the memory and the contents must be the same, the clocks need not. Arbiters, memories and the two pass-through
+blocks (`rd_cmd_chan`, `wr_sts_chan`) are G-form in both: the P-form pass-through blocks are slots on pins and do not fit between channels
+with buffers. A build in which a signal has two drivers is refused.
 
 ```
 python checks/csw/system.py                       # 32 and 64 bits, aligned and `u`, two seeds; 15 s
 python checks/csw/system.py syslev-32 syslev-64u  # the same system made of levels (`rd_sys2_levels.sv`)
 python checks/csw/system.py syswr-32 syswr-64u --seed 1 --mutants   # two write engines; also with `--runs`
 python checks/csw/system.py copy-32 copy-64u --seed 1 --mutants    # one copy channel; also with `--runs`
+python checks/csw/system.py copy-32 copy-64u --seed 1 --pform --mutants   # P-form RTL against G-form RTL; 1 min when it must build
 python checks/csw/arrays.py --mutants --synth    # both arbiters and the router alone with 2, 3 and 8 channels, also in runs and in yosys; 35 s
 python checks/csw/system.py sys-32 sys-32u --seed 1 --mutants -j 1     # 25 s
 python checks/csw/system.py --seed 1 --runs --mutants   # the C that does many clocks in one call; about 30 s
