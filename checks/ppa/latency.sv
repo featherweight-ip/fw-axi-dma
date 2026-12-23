@@ -10,13 +10,14 @@ module tb;
         .a_desc_data(desc), .d_axis_valid(ax_v), .d_axis_ready(1'b1), .d_axis_data(ax), .d_r_valid(r_v), .d_r_ready(r_r),
         .d_r_data(r), .d_sts_valid(sts_v), .d_sts_ready(1'b1), .d_sts_data(sts));
 
-    int cyc = 0, t_desc, t_ar = -1, n_sts = 0, n_desc = 0, left = 0;
+    int cyc = 0, t_desc = -1, t_ar = -1, n_sts = 0, n_desc = 0, left = 0;
     int due[$], len[$];
     assign r_v = left != 0;
     always @(posedge clk) begin
         cyc <= cyc + 1;
         if (!rst) begin
-            if (desc_v && desc_r) begin n_desc <= n_desc + 1; if (n_desc == 0) t_desc <= cyc; end
+            if (desc_v && t_desc < 0) t_desc <= cyc;     // offered, not taken: some engines take it when they are done
+            if (desc_v && desc_r) n_desc <= n_desc + 1;
             if (ar_v) begin due.push_back(cyc + 10); len.push_back(int'(ar.len) + 1); if (t_ar < 0) t_ar <= cyc; end
             if (sts_v) n_sts <= n_sts + 1;
             if (left != 0 ? (left == 1 && r_r) : 1) begin
@@ -28,7 +29,7 @@ module tb;
 
     task automatic go(input string what, input int n, input int bytes);
         repeat (50) @(posedge clk);
-        n_desc = 0; n_sts = 0; t_ar = -1;
+        n_desc = 0; n_sts = 0; t_ar = -1; t_desc = -1;
         desc.len <= 20'(bytes); desc_v <= 1;
         do @(posedge clk); while (!(desc_r && n_desc == n - 1));
         desc_v <= 0;

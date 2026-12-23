@@ -110,9 +110,10 @@ def files(side, swap):
     if [f.parent for f in swap] == [ORIG]:
         return [ROOT / f"model/{side}_eng_top_types_pkg.sv", PKG / f"verilog-axi/rtl/axi_dma_{side}.v", *swap]
     new = {f.stem: f for f in swap}
-    if len(new) != len(swap) or not new.keys() <= set(MODS[side]):
+    types = f"{side}_eng_top_types_pkg"     # a lowered engine brings its own
+    if len(new) != len(swap) or not new.keys() <= {types, *MODS[side]}:
         raise SystemExit(f"cannot use these files together in the {side} engine: {', '.join(map(str, swap))}")
-    return [ROOT / "model/rv_if.sv", ROOT / f"model/{side}_eng_top_types_pkg.sv",
+    return [ROOT / "model/rv_if.sv", new.get(types, ROOT / f"model/{types}.sv"),
             *(new.get(m, G / f"{m}.sv") for m in MODS[side])]
 
 
@@ -158,12 +159,12 @@ def measure(job):
 
 
 def cycles(job):
-    """Lines of latency.sv for one read engine."""
+    """Lines of latency.sv (read engine) or latency_wr.sv (write engine)."""
     name, side, swap, _, defs, base = job
     d = base / name / "sim"
     d.mkdir(parents=True, exist_ok=True)
     run(["verilator", "--binary", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style", "-Wno-MULTIDRIVEN", "-CFLAGS", "-O0", "-j", "1",
-         "--Mdir", d, "-o", "simv", *("-D" + x for x in defs), *files(side, swap), ROOT / "checks/ppa/latency.sv", "--top-module", "tb"],
+         "--Mdir", d, "-o", "simv", *("-D" + x for x in defs), *files(side, swap), ROOT / f"checks/ppa/latency{'_wr' * (side == 'wr')}.sv", "--top-module", "tb"],
         d / "build.log")
     return [x.split()[1:] for x in run([d / "simv"], d / "sim.log").splitlines() if x.startswith("LAT ")]
 
