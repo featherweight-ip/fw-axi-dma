@@ -69,7 +69,7 @@ package:
       commit: 9ebe6cc3d3077259d106533efc6b8187d04ae92e
     - name: fw-hdl-fe-sv
       url: https://github.com/featherweight-hdl/fw-hdl-fe-sv.git
-      commit: 7845a4c33f021b6bd836986be275ab55e503468b
+      commit: 6d6fc17eef03b9141105ffbad86173174273f4bd
       dep-set: default
     - name: zuspec-ir-core
       url: https://github.com/zuspec/zuspec-ir-core.git
@@ -82,7 +82,7 @@ package:
     - name: zuspec-synth
       description: Lowering, equivalence proofs and the solver interface (dv-solve).
       url: https://github.com/zuspec/zuspec-synth.git
-      commit: 30553077f2075d26a915e3e791e5572f1ef6f2d2
+      commit: c0f730dbfaceabe8c90ae52af2ff4a45fe155bbc
       dep-set: default
     - name: zuspec-be-sv
       url: https://github.com/zuspec/zuspec-be-sv.git

@@ -6,8 +6,9 @@
 
 Variants: gform, pform (as written), lead (the G-form with the best option set found in fw-hdl-gpform),
 safe (lead without the one entry that can hang the write engine),
-small (safe with quick short reads, and without 17b: least area at the clock period of the hand-written engines; use this one),
-fast (small with 17b: a shorter period for more area),
+small (safe with quick short reads, without 17b, and with one address register per engine: least area at the clock period
+of the hand-written engines; use this one),
+fast (safe with quick short reads: a shorter period for more area),
 flag (small with 16c: "nothing left" of a counter kept as a register).
 lead-<entry> is lead without that entry, such as lead-wr_eng.aw=0s or lead-17a.
 safe+<port>=<depth> is safe with another buffer at that port, such as safe+rd_addr.cmd=1p; several can follow each other.
@@ -36,11 +37,13 @@ LEAD_DEPTH = ("rd_addr.ar=2;rd_addr.desc=0h:len;rd_data.cmd=0;wr_eng.desc=0h:len
               "rd_data.r=0;rd_data.axis=2;rd_addr.cmd=0c;wr_sts.sts=0c;rd_data.axis=1p;wr_eng.w=1p;rd_addr.ar=0s;wr_eng.aw=0s")
 LEAD = {"bypass": "c", "run_compl": "wr_eng.beat", "run_precompute": "rd_addr.issue_ar,wr_eng.issue_aw",
         "run_q3_fix_on": "9a,10c,10s,11a,13a,13c,13s,17a,17b", "run_port_depth": LEAD_DEPTH}
-# the lead's wr_eng.aw=0s makes W data wait until AW is taken: it hangs with a subordinate that takes W first (bench +awaitw)
+# the lead's wr_eng.aw=0s made W data wait until AW is taken, which hangs with a subordinate that takes W first (bench +awaitw);
+# zuspec-synth c0f730d and later split that action, so SMALL has the entry again
 SAFE = {**LEAD, "run_port_depth": LEAD_DEPTH.replace(";wr_eng.aw=0s", "")}
 # short reads in a row need a command buffer that takes a new entry while the last one is still in use
 FAST = {**SAFE, "run_port_depth": SAFE["run_port_depth"] + ";rd_addr.cmd=1p"}
-SMALL = {**FAST, "run_q3_fix_on": FAST["run_q3_fix_on"].replace(",17b", "")}
+SMALL = {**FAST, "run_q3_fix_on": FAST["run_q3_fix_on"].replace(",17b", ""),
+         "run_port_depth": FAST["run_port_depth"] + ";wr_eng.aw=0s;rd_addr.ar=0t"}
 FLAG = {**SMALL, "run_q3_fix_on": SMALL["run_q3_fix_on"] + ",16c"}
 VARIANTS = {"gform": ("gform", {}), "pform": ("pform", {}), "lead": ("gform", LEAD), "safe": ("gform", SAFE),
             "fast": ("gform", FAST), "small": ("gform", SMALL), "flag": ("gform", FLAG)}
