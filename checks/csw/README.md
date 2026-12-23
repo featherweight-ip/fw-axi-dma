@@ -37,6 +37,8 @@ memory at the end and each status are compared with what the jobs and frames say
 since jobs that are under way together must not overlap.
 `copy2-*`, `copy4-*` and `copy8-*` are several copy channels that share the memory (`copy_sys.sv`), so far only with `--pform`. They need
 `burst_hold.sv`: an arbiter that gives the write bus to a channel whose data has not come yet can stop all channels for good.
+`copy1m2-*` to `copy8m4-*` (channels, memories) have 2 or 4 memories and a pair of splitters per channel, also only with `--pform`. Each
+channel copies between all of them, also across the border of two memories and to addresses in none.
 `--pform` runs no C: it compares the RTL with P-form engines and P-form copy control against the G-form RTL, for all of these systems. The
 items of each channel, the memory and the contents must be the same, the clocks need not. Arbiters, memories and the two pass-through
 blocks (`rd_cmd_chan`, `wr_sts_chan`) are G-form in both: the P-form pass-through blocks are slots on pins and do not fit between channels
@@ -49,6 +51,7 @@ python checks/csw/system.py syswr-32 syswr-64u --seed 1 --mutants   # two write 
 python checks/csw/system.py copy-32 copy-64u --seed 1 --mutants    # one copy channel; also with `--runs`
 python checks/csw/system.py copy-32 copy-64u --seed 1 --pform --mutants   # P-form RTL against G-form RTL; 1 min when it must build
 python checks/csw/system.py copy2-32 copy4-64u copy8-32u --seed 1 --pform   # 2, 4 and 8 copy channels on one memory; RTL only
+python checks/csw/system.py copy4m4-32 --seed 1 --pform --mutants -j 1   # 4 channels, 4 memories, 7 planted bugs; under 1 min
 python checks/csw/arrays.py --mutants --synth    # both arbiters and the router alone with 2, 3 and 8 channels, also in runs and in yosys; 35 s
 python checks/csw/split.py --mutants --synth     # `rd_split`, `wr_split`: one channel to 2 and 4 memories (stand-ins, `echo.sv`), as `arrays.py`; 75 s
 python checks/csw/system.py sys-32 sys-32u --seed 1 --mutants -j 1     # 25 s
