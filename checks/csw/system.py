@@ -1,11 +1,12 @@
 """Two read engines that share one memory (`model/system/rd_sys2.sv`), as C against its RTL, in every clock and by contents.
 
-    python checks/csw/system.py [sys-32 sys-32u sys-64 sys-64u syslev-32 syslev-64u syswr-32 syswr-64u] [--seed N ..] [--stall N] [--buf N] [--mutants] [--runs [--room N ..]]
+    python checks/csw/system.py [sys-32 sys-32u sys-64 sys-64u syslev-32 syslev-64u syswr-32 syswr-64u copy-32 copy-32u copy-64 copy-64u] [--seed N ..] [--stall N] [--buf N] [--mutants] [--runs [--room N ..]]
 
 The comparison in every clock is that of `gform.py`: one program with the C and the Verilated RTL, resets in the second pass.
 `syslev-*` is the same system with each engine in a module of its own that has another level inside, and an arbiter
 and a router with arrays of channels as ports (`rd_sys2_levels.sv`). `syswr-*`: two write engines that store to one memory
 (`wr_sys2.sv`); its jobs, contents and planted bugs are in `syswr.py`, and the memory at the end is compared too.
+`copy-*`: one copy channel, jobs in and `done` out, with a memory that it reads and writes (`copy_sys1.sv`, `syscopy.py`).
 It would not see a mistake that both sides share, because both come from the same source. So what leaves each channel in the first
 pass is also compared with what this file computes from the descriptors and the memory alone: the bytes that count, `keep`, `last`,
 the ID, `dest` and `user` of each beat, and the status. Not checked here: which channel the arbiter serves first (only that C and RTL agree).
@@ -29,6 +30,7 @@ import gform
 import gruns
 import pform
 from gform import GDesign, build_rtl, prepare, run
+import syscopy  # noqa: F401  adds its entry to ENGINES
 import syswr
 from pform import AW, ENGINES, config, items, pack, report, run_c, run_rtl, split, transfers
 from syswr import MEM       # bytes, at address 0; outside there is nothing
@@ -66,6 +68,8 @@ ENGINES["syslev"] = {**ENGINES["sys"], "top": "rd_sys2_levels", "beats": ["r[0]"
                      "files": [f.replace("_arb2", "_arb").replace("_route2", "_route") for f in ENGINES["sys"]["files"][:-1]] + ["system/rd_front.sv", "system/rd_engine.sv", "system/rd_sys2_levels.sv"]}
 CONFIGS = [*(f"sys-{dw}{u}" for dw in (32, 64) for u in ("", "u")), "syslev-32", "syslev-64u"]
 WRITE = ["syswr-32", "syswr-64u"]
+COPY = ["copy-32", "copy-32u", "copy-64", "copy-64u"]
+ALL = [*CONFIGS, *WRITE, *COPY]
 
 # (file, pattern, replacement). None may read an item that is not there: the RTL shows random data then, and both sides would differ.
 MUTANTS = {
@@ -88,7 +92,8 @@ ARRAYS = {
 def planted(name, runs=False):
     """The bugs for this configuration, as {name: (file, pattern, replacement)}; with ``runs`` those for `--runs` too."""
     own = config(name)[0].get("mutants") or {**MUTANTS, **(ARRAYS if name.startswith("syslev") else {})}
-    return {**own, **(RUN_MUTANTS if runs else {})}
+    one = config(name)[0].get("channels") == 1      # an arbiter with one input has nothing to choose: its `last` never changes
+    return {**own, **(RUN_MUTANTS if runs and not one else {})}
 
 
 def all_planted(a, runs=False):
@@ -170,7 +175,7 @@ def plant(m, a, shared):
     return name, None, False
 
 
-def difference(design, rtl, d, mixed=()):
+def difference(design, rtl, d, mixed=(), engines=2):
     """What each channel shows of the first difference, the counts, and the items of `mem_ar` at another place.
     Channels in ``mixed`` carry items of several sources without a number: they are only counted."""
     bad, count = [], {}
@@ -181,7 +186,7 @@ def difference(design, rtl, d, mixed=()):
         if ch.name in mixed:
             continue
         parts = [(f" of engine {e}", [x for x in a if x >> w == e], [x for x in b if x >> w == e]) for e in range(8)] if ch.name in SHARED else [("", a, b)]
-        if not all(x for _, x, _ in parts[:2]):
+        if not all(x for _, x, _ in parts[:engines]):
             bad.append(f"{ch.name}: no items at all: nothing was compared")
         for of, x, y in parts:
             if x != y:
@@ -203,7 +208,7 @@ def in_runs(name, a, seed, n, sub, rtl, edit=None):
     x = gruns.prepare(name, options(a, seed), sub)
     design = gruns.RunDesign(name, edit, room={b: n for b in config(name)[0]["beats"]})
     why = run_c(x, design, [], seed, a.stall, edit)
-    bad, count, moved = difference(design, rtl, x, config(name)[0].get("mixed", ()))
+    bad, count, moved = difference(design, rtl, x, config(name)[0].get("mixed", ()), config(name)[0].get("channels", 2))
     return why + bad, wrong_in(x, name, "c"), count, moved
 
 
@@ -258,7 +263,7 @@ def main_runs(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("configs", nargs="*", default=[*CONFIGS, *WRITE])
+    ap.add_argument("configs", nargs="*", default=ALL)
     ap.add_argument("--seed", type=int, nargs="+", default=[1, 2])
     ap.add_argument("--stall", type=int, default=30, help="how often a pin stalls, in percent")
     ap.add_argument("--buf", type=int, default=1, help="items in each buffer (RV_BUF)")
@@ -267,8 +272,8 @@ def main():
     ap.add_argument("--room", type=int, nargs="+", default=[0, 64], help="with --runs: items in the channels of the beats; 0: as in the RTL")
     ap.add_argument("-j", type=int, default=2)
     a = ap.parse_args()
-    if set(a.configs) - {*CONFIGS, *WRITE}:
-        ap.error(f"configurations: {' '.join([*CONFIGS, *WRITE])}")
+    if set(a.configs) - set(ALL):
+        ap.error(f"configurations: {' '.join(ALL)}")
     if a.runs:
         return main_runs(a)
     gform.OUT.mkdir(parents=True, exist_ok=True)

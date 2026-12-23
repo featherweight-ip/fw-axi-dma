@@ -26,4 +26,22 @@ package sys_types_pkg;
     wr_b_t r;             // named as in sys_r_t: r_route takes both
   } sys_b_t;
 
+  // A copy job, its end, and what `copy_start` tells `copy_done` about it.
+  typedef struct packed {
+    bit [$bits(rd_ar_t)-9:0] src;   // an address, as rd_ar_t.addr
+    bit [$bits(rd_ar_t)-9:0] dst;
+    bit [19:0] len;                 // bytes; 0: nothing to do
+    bit [7:0]  tag;
+  } copy_job_t;
+
+  typedef struct packed {
+    bit [7:0] tag;
+    bit [3:0] error;                // 0, or that of the read engine (4, 5), or that of the write engine (6, 7)
+  } copy_done_t;
+
+  typedef struct packed {
+    bit [7:0] tag;
+    bit       none;                 // length 0: the engines have not been asked
+  } copy_ent_t;
+
 endpackage : sys_types_pkg

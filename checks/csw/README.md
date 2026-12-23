@@ -32,11 +32,15 @@ alone, and compares that with the beats and statuses. `--mutants` plants each of
 both sides, seen by the contents or by items that are left. It does not check whether the arbiter is fair.
 `syswr-*` are two write engines that store to one memory (`model/system/wr_sys2.sv`; jobs, contents and planted bugs in `syswr.py`): the
 memory at the end and each status are compared with what the jobs and frames say. Each engine keeps to its own half of the memory.
+`copy-*` are one copy channel (`model/system/copy_channel.sv`: `copy_ctl` and both engines) on a memory that it reads and writes: jobs in,
+`done` out, memory and each `done` compared with what the jobs say (`syscopy.py`). Sources and destinations are in different halves,
+since jobs that are under way together must not overlap.
 
 ```
 python checks/csw/system.py                       # 32 and 64 bits, aligned and `u`, two seeds; 15 s
 python checks/csw/system.py syslev-32 syslev-64u  # the same system made of levels (`rd_sys2_levels.sv`)
 python checks/csw/system.py syswr-32 syswr-64u --seed 1 --mutants   # two write engines; also with `--runs`
+python checks/csw/system.py copy-32 copy-64u --seed 1 --mutants    # one copy channel; also with `--runs`
 python checks/csw/arrays.py --mutants --synth    # both arbiters and the router alone with 2, 3 and 8 channels, also in runs and in yosys; 35 s
 python checks/csw/system.py sys-32 sys-32u --seed 1 --mutants -j 1     # 25 s
 python checks/csw/system.py --seed 1 --runs --mutants   # the C that does many clocks in one call; about 30 s
