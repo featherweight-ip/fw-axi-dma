@@ -1,6 +1,6 @@
 """One table of hand-written and Zuspec-lowered engines: area, shortest period and cycles, all made here with one flow.
 
-  python checks/ppa/compare.py [design ...] [--dw 32|64] [--aw 32] [--side rd|wr] [--bench | --place] [-j 2] [-v]
+  python checks/ppa/compare.py [design ...] [--dw 32|64] [--aw 32] [--side rd|wr] [--bench | --place [--clock <ns> ...]] [-j 2] [-v]
       all of them, nothing kept: 4 min and lowering
 
 Designs: orig (verilog-axi), orig4, orig8 (the same with every FIFO cut
@@ -14,6 +14,8 @@ summed over the normal runs, and how many runs have the original's trace. Aligne
 --side measures one engine only, in half the time: for a lowering option that touches only that one.
 --place prints area and period after placement instead (place.py: 5 recipes at 2 utilizations, about 1 min per engine), and compares every
 design with the first one run by run; a change counts only if all runs agree on its sign.
+--clock 3.0 (with --place, one or more): the area at that clock. Every netlist gets the same target, the small and slow recipe `own`
+too (12 runs); the areas, and the comparison with the first design, are of the runs that meet the clock.
 A measurement is kept in rundir/ppa/compare/ and reused while its sources and this flow are the same."""
 import argparse
 import hashlib
@@ -92,10 +94,10 @@ def key(what, *parts):
     return hashlib.sha256("\0".join([repr(parts[1:]), *(f"{f.name}\0{f.read_text()}" for f in [*here, *parts[0]])]).encode()).hexdigest()
 
 
-def kept(what, job, f):
-    """The result of f(job), from the last call if nothing it depends on has changed."""
+def kept(what, job, f, *opts):
+    """The result of f(job), from the last call if nothing it depends on has changed. opts: what else it depends on."""
     name, side, swap, top, defs, base = job
-    c, k = base / name / f"{what}.json", key(what, run.files(side, swap), top, defs)
+    c, k = base / name / f"{'_'.join(map(str, (what, *opts)))}.json", key(what, run.files(side, swap), top, defs, *opts)
     if c.exists() and (old := json.loads(c.read_text()))["key"] == k:
         return old["result"]
     r = f(job)
@@ -131,6 +133,27 @@ def placed(ex, jobs, syn, sides, names, verbose):
             ref = ref or res
 
 
+def clocked(ex, jobs, syn, sides, names, clocks, verbose):
+    """Print the area of the engines at each clock, and every design against the first."""
+    for s in sides:
+        for c in clocks:
+            print(f"\n{f'{s}, placed for {c:g} ns':34}{'runs that meet it':>18}{'worst slack':>13}{'smallest um2':>14}{'median um2':>12}")
+            ref = None
+            for n in names:
+                before = syn[n, s].result()
+                res = kept("place", jobs[n, s],
+                           lambda j: {f"{r} {u}%": f.result() for (r, u), f in place.sweep(ex, j, before, 1.0, c).items()}, c)  # noqa: B023
+                met = {x: r for x, r in res.items() if r["slack"] >= 0}
+                ar = [r["area"] for r in met.values()]
+                print(f"{n:34}{f'{len(met)} of {len(res)}':>18}{min(r['slack'] for r in res.values()):13.2f}"
+                      + (f"{min(ar):14.0f}{statistics.median(ar):12.0f}" if ar else f"{'-':>14}{'-':>12}"), flush=True)
+                for x, r in res.items() if verbose else ():
+                    print(f"    {x:14}{r['area']:8.0f}{r['slack']:7.2f}")
+                if ref is not None and (both := ref.keys() & met.keys()):
+                    print(f"    against {names[0]}: area {run.verdict({x: ref[x] for x in both}, met, 'area', 0)}, {len(both)} pairs")
+                ref = met if ref is None else ref
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("design", nargs="*", default=ALL, metavar="design", help=", ".join(ALL))
@@ -139,6 +162,7 @@ def main():
     p.add_argument("--side", choices=("rd", "wr"))
     p.add_argument("--bench", action="store_true")
     p.add_argument("--place", action="store_true")
+    p.add_argument("--clock", type=float, nargs="+", metavar="NS", help="with --place: area at this clock period")
     p.add_argument("-j", dest="jobs", type=int, default=2, help="runs at once; 1 to measure rd and wr in two calls side by side")
     p.add_argument("-v", action="store_true", help="also every recipe, with its worst path")
     a = p.parse_args()
@@ -146,6 +170,8 @@ def main():
         p.error("--bench needs both engines")
     if a.place and a.bench:
         p.error("--place and --bench are separate tables")
+    if a.clock and not a.place:
+        p.error("--clock needs --place")
     sides = (a.side,) if a.side else ("rd", "wr")
     defs, base = [f"AW={a.aw}", f"DW={a.dw}"], OUT / f"a{a.aw}d{a.dw}"
     base.mkdir(parents=True, exist_ok=True)
@@ -154,6 +180,8 @@ def main():
         jobs = {k: (f"{k[1]}_{k[0].replace(':', '_')}", k[1], src[k], f"{k[1]}_eng_top", defs, base) for s in sides for n in a.design
                 for k in [(n, s)]}
         syn = {k: ex.submit(kept, "measure", j, run.measure) for k, j in jobs.items()}
+        if a.clock:
+            return clocked(ex, jobs, syn, sides, a.design, a.clock, a.v)
         if a.place:
             return placed(ex, jobs, syn, sides, a.design, a.v)
         lat = {k: ex.submit(kept, "cycles", j, run.cycles) for k, j in jobs.items()}

@@ -38,13 +38,14 @@ def place(net, top, target, util, out, detail=False):
     return res | {"period": target - res["slack"]}
 
 
-def sweep(ex, job, syn, tight):
-    """{(recipe, util): future of place()} of a job of run.measure, whose result is syn."""
+def sweep(ex, job, syn, tight, clock=None):
+    """{(recipe, util): future of place()} of a job of run.measure, whose result is syn. With a clock (ns), that is the target of every
+    netlist, and the slow and small recipe `own` takes part."""
     name, *_, top, _, base = job
-    d = base / name / f"tight{tight}"
+    d = base / name / (f"clock{clock}" if clock else f"tight{tight}")
     d.mkdir(exist_ok=True)
-    return {(r, u): ex.submit(place, base / name / f"{i}.v", top, tight * syn[r][1], u, d / f"{i}_{u}")
-            for i, r in enumerate(run.RECIPES) if r != "own" for u in UTILS}
+    return {(r, u): ex.submit(place, base / name / f"{i}.v", top, clock or tight * syn[r][1], u, d / f"{i}_{u}")
+            for i, r in enumerate(run.RECIPES) if clock or r != "own" for u in UTILS}
 
 
 def detail(ex, job, syn, tight):
