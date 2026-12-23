@@ -1,6 +1,7 @@
 """One table of hand-written and Zuspec-lowered engines: area, shortest period and cycles, all made here with one flow.
 
-  python checks/ppa/compare.py [design ...] [--dw 32|64] [--aw 32] [--bench] [-v]     all, nothing kept: 4 min and lowering
+  python checks/ppa/compare.py [design ...] [--dw 32|64] [--aw 32] [--side rd|wr] [--bench] [-v]
+      all of them, nothing kept: 4 min and lowering
 
 Designs: orig (verilog-axi), orig4, orig8 (the same with every FIFO cut
 to 4 or 8 entries, from 32; with 2 it loses data), a2gr (the hand RTL of fw-hdl-gpform, read from
@@ -10,6 +11,7 @@ for each variant of lower.py, such as lower:safe or lower:safe-17a.
 Area and period: run.measure, synthesis only, median and range of its `fast` recipes. Cycles: latency.sv and latency_wr.sv, one
 engine alone, no stalls. --bench adds the whole DMA in bench/run.py (3 seeds with pauses; +awaitw and +rout=1 for hangs): cycles
 summed over the normal runs, and how many runs have the original's trace. Aligned transfers only.
+--side measures one engine only, in half the time: for a lowering option that touches only that one.
 A measurement is kept in rundir/ppa/compare/ and reused while its sources and this flow are the same."""
 import argparse
 import hashlib
@@ -55,7 +57,7 @@ def orig(name, side, base):
     return [f]
 
 
-def sources(ex, names, aw, dw, base):
+def sources(ex, names, aw, dw, base, sides=("rd", "wr")):
     """{(design, side): files that replace the G-form's}."""
     res, low = {}, {}
     if "both" in names:
@@ -63,7 +65,7 @@ def sources(ex, names, aw, dw, base):
         res = {("both", s): made[f"{s}_both"][1] for s in ("rd", "wr")}
     with ProcessPoolExecutor(2) as px:
         for n in names:
-            for s in ("rd", "wr"):
+            for s in sides:
                 if n.startswith("lower:"):
                     low[n, s] = px.submit(lower.attempt, (n[6:], s, dw, aw, False))
                 elif n in ("orig", "orig2", "orig4", "orig8"):
@@ -108,14 +110,18 @@ def main():
     p.add_argument("design", nargs="*", default=ALL, metavar="design", help=", ".join(ALL))
     p.add_argument("--aw", type=int, default=32)
     p.add_argument("--dw", type=int, default=32, choices=(32, 64))
+    p.add_argument("--side", choices=("rd", "wr"))
     p.add_argument("--bench", action="store_true")
     p.add_argument("-v", action="store_true", help="also every recipe, with its worst path")
     a = p.parse_args()
+    if a.side and a.bench:
+        p.error("--bench needs both engines")
+    sides = (a.side,) if a.side else ("rd", "wr")
     defs, base = [f"AW={a.aw}", f"DW={a.dw}"], OUT / f"a{a.aw}d{a.dw}"
     base.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(2) as ex:
-        src = sources(ex, a.design, a.aw, a.dw, base)
-        jobs = {k: (f"{k[1]}_{k[0].replace(':', '_')}", k[1], src[k], f"{k[1]}_eng_top", defs, base) for s in ("rd", "wr") for n in a.design
+        src = sources(ex, a.design, a.aw, a.dw, base, sides)
+        jobs = {k: (f"{k[1]}_{k[0].replace(':', '_')}", k[1], src[k], f"{k[1]}_eng_top", defs, base) for s in sides for n in a.design
                 for k in [(n, s)]}
         lat = {k: ex.submit(kept, "cycles", j, run.cycles) for k, j in jobs.items()}
         syn = {k: ex.submit(kept, "measure", j, run.measure) for k, j in jobs.items()}
@@ -125,7 +131,7 @@ def main():
                                  swap=[*src[n, "rd"], *src[n, "wr"]]) for n in a.design}
             ref = b.one("orig", f"dw{a.dw}", [1, 2, 3], strict=True, aw=a.aw)
         print(f"AW={a.aw} DW={a.dw}, synthesis only, no placement. Median (range) of {len(run.KS)} fast recipes")
-        for s in ("rd", "wr"):
+        for s in sides:
             heads = [" ".join(x[:-1]) for x in lat[a.design[0], s].result()]
             print(f"\n{s:16}{'area um2':>23}{'flops':>7}{'period ns':>20}" + "".join(f"{h:>17}" for h in heads))
             for n in a.design:
