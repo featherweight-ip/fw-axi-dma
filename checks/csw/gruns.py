@@ -19,7 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import gform
-from pform import LOGS, ROOT, Design, arguments, build_rtl, compare, config, items, parse, report, run_c, run_rtl
+from pform import FILL, LOGS, ROOT, Design, arguments, build_rtl, compare, config, items, parse, report, run_c, run_rtl
 from zuspec.be.sw.proc import GformProgram
 
 OUT = ROOT / "rundir/csw/gruns"
@@ -90,6 +90,10 @@ DRAIN = """        {{ static int left; while ({c}_items(&t.c_{n})) {{
 class RunDesign(Design):
     form = "gform"
 
+    def __init__(self, name, *args, **more):
+        self.memories = config(name)[0].get("memories", ())     # "<instance>.<array>"
+        super().__init__(name, *args, **more)
+
     def generate(self, types, comps):
         self.prog = GformProgram(types)
         size = {ch.name: max(ch.capacity, self.room.get(ch.name, 0)) for ch in self.channels}
@@ -108,11 +112,12 @@ class RunDesign(Design):
             if ch.consumer.is_pins:
                 pins.append(DRAIN.format(n=n, c=c.c_name))
             finish.append(f'    if ({c.c_name}_items(&t.c_{n})) printf("left {n} %u\\n", {c.c_name}_items(&t.c_{n}));')
+        setup += [f'    FILL(t.m_{m}, "{m}.in");' for m in self.memories]
         return ("static void on_push(const void *c, const void *item);\n#define ZSP_ON_PUSH on_push\n"
                 "#include <stdio.h>\n#include <stdlib.h>\n"
                 "#define ZSP_GFORM_CHECK(c, t) do { if (!(c)) { puts(t); exit(1); } } while (0)\n" + self.prog.text()
                 + LOGS.format(channels="", count=len(self.channels), packs=self.packs())
-                + MAIN.format(files="\n".join(files), setup="\n".join(setup), pins="\n".join(pins), finish="\n".join(finish)))
+                + FILL + MAIN.format(files="\n".join(files), setup="\n".join(setup), pins="\n".join(pins), finish="\n".join(finish)))
 
 
 def prepare(name, a, sub):
@@ -127,8 +132,8 @@ def prepare(name, a, sub):
 
 
 def rooms(name, a):
-    """For each ``--room``: {channel of beats: room}. The P-form tells which channels carry beats."""
-    beats = Design(name).beats
+    """For each ``--room``: {channel of beats: room}. The engine's entry names the channels that carry beats, or its P-form tells."""
+    beats = config(name)[0].get("beats") or Design(name).beats
     return {n: {b: n for b in beats} for n in a.room}
 
 

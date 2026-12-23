@@ -336,6 +336,13 @@ class Design:
             packs=self.packs(), ends="\n".join(ends), setup="\n".join(setup), threads="\n".join(threads), finish=finish))
 
 
+# In C, for an engine with memories inside (`memories` in its entry).
+FILL = """/* words of up to 64 bits, in hex, one for each element */
+#define FILL(a, name) do { FILE *f = fopen(name, "r"); unsigned long long v; \\
+    for (size_t i = 0; i < sizeof(a) / sizeof((a)[0]); i++) { \\
+        if (!f || fscanf(f, "%llx", &v) != 1) { puts("too few words in " name); exit(1); } (a)[i] = v; } \\
+    fclose(f); } while (0)
+"""
 GCC = ["gcc", "-O1", "-Wall", "-g", "-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-I", rt.include_dir()]
 
 
@@ -416,6 +423,7 @@ def build_rtl(name, design):
             body.append(f"  always @(posedge clk) {ch.consumer.pins['ready']} <= $urandom_range(99) >= stall;")
         body.append(f'  int f_{n}; initial f_{n} = $fopen("{n}.rtl", "w");\n'
                     f'  always @(posedge clk) if (dut.{n}.xfer) $fdisplay(f_{n}, "%h", dut.{n}.data);')
+    body += [f'  initial $readmemh("{m}.in", dut.{m});' for m in eng.get("memories", ())]
     tb = TB.format(decl="\n".join(decl), top=eng["top"], pins="".join(pins), body="\n".join(body),
                    any=" || ".join(f"dut.{c.name}.xfer" for c in design.channels), finish="\n".join(finish))
     files = sources(eng, design.form)

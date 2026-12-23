@@ -1,6 +1,6 @@
 """Two read engines that share one memory (`model/system/rd_sys2.sv`), as C against its RTL, in every clock and by contents.
 
-    python checks/csw/system.py [sys-32 sys-32u sys-64 sys-64u] [--seed N ..] [--stall N] [--buf N] [--mutants]
+    python checks/csw/system.py [sys-32 sys-32u sys-64 sys-64u] [--seed N ..] [--stall N] [--buf N] [--mutants] [--runs [--room N ..]]
 
 The comparison in every clock is that of `gform.py`: one program with the C and the Verilated RTL, resets in the second pass.
 It would not see a mistake that both sides share, because both come from the same source. So what leaves each channel in the first
@@ -8,7 +8,13 @@ pass is also compared with what this file computes from the descriptors and the 
 the ID, `dest` and `user` of each beat, and the status. Not checked here: which channel the arbiter serves first (only that C and RTL agree).
 
 `--mutants` plants bugs, each twice: in the C only, which the clocks must show, and in both sides, which only the contents (or
-items that are left) can show. Output: `rundir/csw/gform/sys-*`."""
+items that are left) can show. Output: `rundir/csw/gform/sys-*`.
+
+`--runs`: the C that does many clocks in one call (`gruns.py`) instead, with the rooms `--room` in the channels of the beats. Its arbiter may
+choose in another order than the RTL, and both are right. So the items of each channel are compared in their order, those in the two
+channels that both engines share (`mem_ar`, `mem_r`) for each engine on its own; and the contents as above. How many
+items of `mem_ar` stand at another place than in the RTL is shown as `moved`. `--mutants` then plants bugs in the C only, and both the
+comparison and the contents must show each (those of the arbiter's own state: one of them). Output: `rundir/csw/gruns/sys-*`."""
 import argparse
 import random
 import shutil
@@ -17,19 +23,21 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import gform
+import gruns
+import pform
 from gform import GDesign, build_rtl, prepare, run
-from pform import AW, ENGINES, config, pack, report, transfers
+from pform import AW, ENGINES, config, items, pack, report, run_c, run_rtl, transfers
 
 MEM = 1 << 16       # bytes, at address 0 (`MEM_AW` of ram_rd); outside there is nothing
 FIELDS = (AW, 20, 8, 8, 8, 1)       # rd_desc_t: addr, len, tag, id, dest, user
 
 
-def stimulus(rng, dw, unal, n=200):
+def stimulus(rng, dw, unal, n=200, big=(True, False)):
     """Descriptors for each channel, most of them inside the memory, some over its end or outside, and what the memory holds."""
     x = {"ram.mem": [rng.getrandbits(dw) for _ in range(MEM * 8 // dw)]}
     for ch in range(2):
         x[f"desc{ch}"] = desc = []
-        for i, (addr, size) in enumerate(transfers(rng, dw // 8, unal, n, big=ch == 0)):
+        for i, (addr, size) in enumerate(transfers(rng, dw // 8, unal, n, big=big[ch])):
             if size < 0x90000:                      # the long one wraps to address 0 and then reads the whole memory
                 where = rng.random()
                 if where < .9:
@@ -40,7 +48,13 @@ def stimulus(rng, dw, unal, n=200):
     return x
 
 
-ENGINES["sys"] = dict(top="rd_sys2", stimulus=stimulus, memories=["ram.mem"], files=[
+def count(stim, dw):
+    """The beats that both engines give at AXIS."""
+    return sum(-(-split(v, FIELDS)[1] // (dw // 8)) for ch in range(2) for v in stim[f"desc{ch}"])
+
+
+ENGINES["sys"] = dict(count=count, speed={"long": dict(big=(True, True)), "short": dict(n=2000, big=(False, False))},    # for `speed.py`
+    top="rd_sys2", stimulus=stimulus, memories=["ram.mem"], beats=["r0", "r1", "axis0", "axis1", "mem_r"], files=[
     "rv_if.sv", "rd_eng_top_types_pkg.sv", "system/sys_types_pkg.sv", "pform/rd_addr.sv", "pform/rd_cmd_chan.sv", "pform/rd_data.sv",
     "system/ar_arb2.sv", "system/ram_rd.sv", "system/r_route2.sv", "system/rd_sys2.sv"])
 CONFIGS = [f"sys-{dw}{u}" for dw in (32, 64) for u in ("", "u")]
@@ -55,10 +69,11 @@ MUTANTS = {
     "memory-beats": ("ram_rd.sv", r"left <= q\.ar\.len;", "left <= q.ar.len == 9 ? 8'd8 : q.ar.len;"),
     "memory-channel": ("ram_rd.sv", r"ch   <= q\.ch;", "ch   <= q.ar.len == 5 ? CHW'(0) : q.ch;"),
 }
-
-
-def numbers(path):
-    return [int(x, 16) for x in path.read_text().split()]
+# For `--runs`: in the C, what an action sees of the action before it in the same clock.
+RUN_MUTANTS = {
+    "arbiter-new-last": ("C", r"(?s)const uint8_t o_last = s->last;(.*?)    \} while \(fired", r"\n#define o_last s->last\n\g<1>\n#undef o_last\n    } while (fired"),
+}
+SHARED = ("mem_ar", "mem_r")        # channels with items of both engines; the number of the engine is on top
 
 
 def split(v, widths):
@@ -70,13 +85,13 @@ def split(v, widths):
     return out[::-1]
 
 
-def contents(d, dw, unal):
+def contents(d, dw, unal, ext="out"):
     """What is wrong with the items that left, by the descriptors and the memory in folder ``d``."""
     strb, bad = dw // 8, []
-    mem = b"".join(w.to_bytes(strb, "little") for w in numbers(d / "ram.mem.in"))
+    mem = b"".join(w.to_bytes(strb, "little") for w in items(d / "ram.mem.in"))
     for ch in range(2):
         axis, sts = [], []
-        for v in numbers(d / f"desc{ch}.in"):
+        for v in items(d / f"desc{ch}.in"):
             addr, size, tag, *ids = split(v, FIELDS)
             if not unal:
                 addr -= addr % strb                 # an aligned engine does not look at these bits
@@ -87,10 +102,10 @@ def contents(d, dw, unal):
             touched = (a % (1 << AW) for a in range(addr, addr + size))
             sts.append((tag, 5 if any(a >= MEM for a in touched) else 0))       # 5: decode error
         got = []
-        for v in numbers(d / f"axis{ch}.out"):
+        for v in items(d / f"axis{ch}.{ext}"):
             x, keep, *rest = split(v, (dw, strb, 1, 8, 8, 1))
             got.append((x & sum(0xff << 8 * i for i in range(strb) if keep >> i & 1), keep, *rest))
-        for what, want, have in ((f"axis{ch}", axis, got), (f"sts{ch}", sts, [tuple(split(v, (8, 4))) for v in numbers(d / f"sts{ch}.out")])):
+        for what, want, have in ((f"axis{ch}", axis, got), (f"sts{ch}", sts, [tuple(split(v, (8, 4))) for v in items(d / f"sts{ch}.{ext}")])):
             if want != have:
                 i = next((i for i, (a, b) in enumerate(zip(want, have)) if a != b), min(len(want), len(have)))
                 show = lambda x: " ".join(f"{f:x}" for f in x[i]) if i < len(x) else "nothing"
@@ -129,6 +144,78 @@ def plant(m, a, shared):
     return name, None, False
 
 
+def difference(design, rtl, d):
+    """What each channel shows of the first difference, the counts, and the items of `mem_ar` at another place."""
+    bad, count = [], {}
+    c = {ch.name: items(d / f"{ch.name}.c") for ch in design.channels}
+    for ch in design.channels:
+        a, b, w = rtl[ch.name], c[ch.name], design.width(ch) - 3
+        count[ch.name] = len(a)
+        parts = [(f" of engine {e}", [x for x in a if x >> w == e], [x for x in b if x >> w == e]) for e in range(8)] if ch.name in SHARED else [("", a, b)]
+        if not all(x for _, x, _ in parts[:2]):
+            bad.append(f"{ch.name}: no items at all: nothing was compared")
+        for of, x, y in parts:
+            if x != y:
+                i = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+                show = lambda s: f"{s[i]:x}" if i < len(s) else "nothing"
+                bad.append(f"{ch.name}: item {i}{of}: RTL {show(x)}, C {show(y)} ({len(x)} and {len(y)} items)")
+    return bad, count, sum(x != y for x, y in zip(rtl["mem_ar"], c["mem_ar"]))
+
+
+def in_runs(name, a, seed, n, sub, rtl, edit=None):
+    """The C in runs with room ``n``: (its complaints and differences, what is wrong with the contents, counts, items moved)."""
+    x = gruns.prepare(name, options(a, seed), sub)
+    design = gruns.RunDesign(name, edit, room={b: n for b in ENGINES["sys"]["beats"]})
+    why = run_c(x, design, [], seed, a.stall, edit)
+    bad, count, moved = difference(design, rtl, x)
+    return why + bad, contents(x, *config(name)[1:], "c"), count, moved
+
+
+def rtl_items(name, a, seed, fresh):
+    design = gruns.RunDesign(name, room={})
+    if fresh:
+        x = gruns.prepare(name, options(a, seed), "rtl")
+        bad = run_rtl(x, pform.build_rtl(name, design), seed, a.stall)
+    else:
+        x, bad = gruns.OUT / f"{name}-s{seed}/rtl", []
+    return bad, {c.name: items(x / f"{c.name}.rtl") for c in design.channels}
+
+
+def check_runs(name, a, seed):
+    t0 = time.time()
+    bad, rtl = rtl_items(name, a, seed, True)
+    places = {}
+    for n in a.room:
+        diff, wrong, count, places[f"moved with room {n}"] = in_runs(name, a, seed, n, f"room{n}", rtl)
+        bad += [f"room {n}: {x}" for x in diff + wrong]
+    return bad, {**count, **places}, {}, time.time() - t0
+
+
+def plant_runs(m, a):
+    seed, edit, seen = a.seed[0], {**MUTANTS, **RUN_MUTANTS}[m], []
+    for name in a.configs:
+        _, rtl = rtl_items(name, a, seed, False)
+        for n in a.room:
+            diff, wrong, *_ = in_runs(name, a, seed, n, m, rtl, edit)
+            if diff and wrong or (diff or wrong) and m in RUN_MUTANTS:
+                shutil.rmtree(gruns.OUT / f"{name}-s{seed}" / m)
+                return f"caught in {name} room {n}: {(diff or wrong)[0].strip()[:110]}" + (f"; {wrong[0][:80]}" if diff and wrong else "")
+            seen += diff[:1] + wrong[:1]
+    return "NOT CAUGHT" + (f" by both: {seen[0]}" if seen else "")
+
+
+def main_runs(a):
+    gruns.OUT.mkdir(parents=True, exist_ok=True)
+    pform.OUT.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(a.j) as ex:
+        list(ex.map(lambda c: pform.build_rtl(c, gruns.RunDesign(c, room={})), a.configs))
+        failed = report([(f"{c} seed {s}", ex.submit(check_runs, c, a, s)) for c in a.configs for s in a.seed])
+        for m, f in [(m, ex.submit(plant_runs, m, a)) for m in ({**MUTANTS, **RUN_MUTANTS} if a.mutants else ())]:
+            print(f"planted {m}: {f.result()}")
+            failed |= f.result().startswith("NOT")
+    return failed
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("configs", nargs="*", default=CONFIGS)
@@ -136,10 +223,14 @@ def main():
     ap.add_argument("--stall", type=int, default=30, help="how often a pin stalls, in percent")
     ap.add_argument("--buf", type=int, default=1, help="items in each buffer (RV_BUF)")
     ap.add_argument("--mutants", action="store_true")
+    ap.add_argument("--runs", action="store_true", help="the C that does many clocks in one call")
+    ap.add_argument("--room", type=int, nargs="+", default=[0, 64], help="with --runs: items in the channels of the beats; 0: as in the RTL")
     ap.add_argument("-j", type=int, default=2)
     a = ap.parse_args()
     if set(a.configs) - set(CONFIGS):
         ap.error(f"configurations: {' '.join(CONFIGS)}")
+    if a.runs:
+        return main_runs(a)
     gform.OUT.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(a.j) as ex:
         # One build for each configuration first: two seeds must not build in the same folder.

@@ -27,7 +27,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from pform import AW, ROOT, Design, arguments, config, defines, once, parse, report, sources
+from pform import AW, FILL, ROOT, Design, arguments, config, defines, once, parse, report, sources
 from zuspec.be.sw.proc import GformProgram
 
 OUT = ROOT / "rundir/csw/gform"
@@ -84,11 +84,6 @@ int model_clock(int rst, const unsigned char *valid, const u128 *data, const uns
 MODEL = """
 static eng_t t;
 static int more = 1;
-/* words of up to 64 bits, in hex, one for each element */
-#define FILL(a, name) do {{ FILE *f = fopen(name, "r"); unsigned long long v; \\
-    for (size_t i = 0; i < sizeof(a) / sizeof((a)[0]); i++) {{ \\
-        if (!f || fscanf(f, "%llx", &v) != 1) {{ puts("too few words in " name); exit(1); }} (a)[i] = v; }} \\
-    fclose(f); }} while (0)
 void model_look(look_t *l) {{
 {look}
 }}
@@ -217,7 +212,7 @@ class GDesign(Design):
                             f"    if (l[{k}].valid) l[{k}].data = {value(f'{x}.q[{x}.mv % {size}]')};")
         return ('#include <stdio.h>\n#include <stdlib.h>\n#include "look.h"\n#define ZSP_GFORM_CHECK(c, t) '
                 "do { if (!(c)) { puts(t); exit(1); } } while (0)\n" + self.prog.text()
-                + MODEL.format(look="\n".join(look), pins="\n".join(pins),
+                + FILL + MODEL.format(look="\n".join(look), pins="\n".join(pins),
                                fill="".join(f' FILL(t.m_{m}, "{m}.in");' for m in self.memories)))
 
 

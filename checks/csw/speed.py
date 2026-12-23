@@ -18,6 +18,10 @@ brackets. The output items of the last pass must be the same in all programs, an
 One exception: from the original write engine only the number of items must agree. It ignores a partial `tkeep` in the middle
 of a frame and reports another length for some short frames; how many items differ is shown.
 
+Two engines on one memory (`sys-32` and so on, see `system.py`): only `rtl-g`, `c-g` and `c-gr`. The memory is inside, so a beat is one
+that leaves at AXIS of either engine. In `long` each engine has a transfer of 590 KB. `--parts` shows for `c-gr` how the time is divided
+among the modules, by the clock counter of the processor read around each call (x86; this adds some ns per call).
+
 Output: `rundir/csw/speed/`. Verilated programs are kept until their sources change."""
 import argparse
 import hashlib
@@ -28,10 +32,11 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
+import system
 import zuspec.rt.core as rt
 from gform import GDesign
 from gruns import RunDesign
-from pform import CONFIGS, ROOT, Design, config, defines, items, sources
+from pform import CONFIGS, FILL, ROOT, Design, config, defines, items, sources
 
 OUT = ROOT / "rundir/csw/speed"
 PROGRAMS = ("orig", "rtl-p", "rtl-g", "c-p", "c-g", "c-pr", "c-gr")   # c-pr, c-gr: c-p and c-g in runs, with room for --room items in the channels of the beats
@@ -87,9 +92,10 @@ int main(int argc, char **argv) {{
 """
 
 
-def main_text(chans):
+def main_text(design):
     """`main` and the declarations before it. The items of the output channels are counted in `learn`."""
-    load, learned, same, dump = [], [], [], []
+    chans, load, learned, same, dump = design.channels, [], [], [], []
+    extra = 1 << 20 if getattr(design, "memories", ()) else 1000        # what a memory inside gives is no input item
     for k, c in enumerate(chans):
         if c.producer.is_pins:
             load.append(f'    {{ u128 *x; n_{k} = get_items("{c.name}", &x); v_{k} = (T_{k} *)malloc(n_{k} * sizeof(T_{k}) + 64);\n'
@@ -103,7 +109,7 @@ def main_text(chans):
     # room for outputs: never more than a few items per input item (checked in the learning pass)
     for k, c in enumerate(chans):
         if c.consumer.is_pins:
-            load.append(f"    max_{k} = 2 * total + 1000; v_{k} = (T_{k} *)calloc(max_{k}, sizeof(T_{k}));")
+            load.append(f"    max_{k} = 2 * total + {extra}; v_{k} = (T_{k} *)calloc(max_{k}, sizeof(T_{k}));")
     learned.append("    total = " + " + ".join(f"n_{k}" for k, c in enumerate(chans) if c.producer.is_pins or c.consumer.is_pins) + ";")
     return MAIN.format(load="\n".join(load), learned="\n".join(learned), same="\n".join(same), dump="\n".join(dump))
 
@@ -179,12 +185,15 @@ def rtl_main(eng, design):
             move.append(f'        if (d.{v}) {{ if (LEARN && i_{k} >= max_{k}) die("too many items"); v_{k}[i_{k}++] = d.{x}; moved++; }}')
     return (f'#include <type_traits>\n#include "V{top}.h"\ndouble sc_time_stamp() {{ return 0; }}\n' + COMMON + chan
             + RTL_LOOP.format(top=top, **{n: "\n".join(t) for n, t in dict(conv=conv, first=first, move=move, next=nxt, ready=ready).items()},
-                              pins=" ".join(pins), empty=" ".join(empty)) + main_text(design.channels))
+                              pins=" ".join(pins), empty=" ".join(empty)) + main_text(design))
 
 
 def build_rtl(name, kind, design, buf):
     eng, dw, unal = config(name)
     src = original(eng, unal) if kind == "orig" else {f.name: f.read_text() for f in sources(eng, {"rtl-p": "pform", "rtl-g": "gform"}[kind])}
+    for m in eng.get("memories", ()):
+        f = eng["top"] + ".sv"
+        src[f] = src[f].replace("endmodule", f'    initial $readmemh("{m}.in", {m});\nendmodule')
     src["main.cpp"] = rtl_main(eng, design)
     # the options of bench/sizing/run.sh
     cmd = ["verilator", "--cc", "--exe", "--build", "-j", "1", "-O3", "--x-assign", "fast", "--x-initial", "fast", "--no-assert", "--no-timing" if kind == "orig" else "--timing",
@@ -216,7 +225,7 @@ static void bench(long total) {{ (void)total;
 G_LOOP = """
 static eng_t t;
 static int more = 1;
-static void begin(void) {{ eng_init(&t); eng_reset(&t); }}
+static void begin(void) {{ eng_init(&t); eng_reset(&t);{fill} }}
 static inline __attribute__((always_inline)) long loop(const int LEARN, long left) {{
     long n = 0, idle = 0;
 {first}
@@ -235,7 +244,7 @@ static long pass(long total) {{ return loop(0, total); }}
 # Many clocks per turn: all that fits goes in, each module runs, all that came goes out.
 GR_LOOP = """
 static eng_t t;
-static void begin(void) {{ eng_init(&t); }}
+static void begin(void) {{ eng_init(&t);{fill} }}
 static inline __attribute__((always_inline)) long loop(const int LEARN) {{
     (void)LEARN;
 {first}
@@ -313,6 +322,7 @@ def c_main(kind, design):
         bare.append(f"    for (long i = 0; i < n_{k}; i++) {{ static T_{k} x; " + (f"x = v_{k}[i];" if ch.producer.is_pins else f"v_{k}[i] = x;")
                     + ' asm volatile("" :: "m"(x) : "memory"); }')
     first = [f"    i_{k} = 0;" for k, _, _ in ends]
+    fill = "".join(f' FILL(t.m_{m}, "{m}.in");' for m in getattr(design, "memories", ()))
     if kind == "c-g":
         pins = []
         for k, ch, c in ends:
@@ -320,11 +330,11 @@ def c_main(kind, design):
             pins.append(f"        if (i_{k} < n_{k} && {f}_room({x})) {{ {f}_load({x}, v_{k}[i_{k}++]); more = 1; moved++; }}" if ch.producer.is_pins else
                         f'        if ({f}_has({x})) {{ if (LEARN && i_{k} >= max_{k}) die("too many items"); v_{k}[i_{k}++] = *{f}_item({x}); '
                         f"{f}_pop({x}); more = 1; moved++; }}")
-        body = G_LOOP.format(first="\n".join(first), pins="\n".join(pins))
+        body = G_LOOP.format(fill=fill, first="\n".join(first), pins="\n".join(pins))
     elif kind == "c-gr":
         feeds, drains = ([text.format(k=k, c=c.c_name, x=f"&t.c_{ch.name}") for k, ch, c in ends if ch.producer.is_pins == way]
                          for text, way in ((GR_FEED, True), (GR_DRAIN, False)))
-        body = GR_LOOP.format(first="\n".join(first), pins="\n".join(feeds), drains="\n".join(drains))
+        body = GR_LOOP.format(fill=fill, first="\n".join(first), pins="\n".join(feeds), drains="\n".join(drains))
     else:
         num, threads = {c.name: k for k, c in enumerate(design.channels)}, []
         body = ('#include "zsp_alloc.h"\nstatic zsp_alloc_t al; static zsp_timebase_t tb; static int learning;\n'
@@ -339,13 +349,32 @@ def c_main(kind, design):
             threads.append(f"    static eng_{inst}_ports_t p_{inst}; " + " ".join(f"p_{inst}.{p} = &ch_{num[n]};" for p, n in ports.items())
                            + f" zsp_timebase_thread_create(&tb, eng_{inst}, 0, &p_{inst});")
         body += P_LOOP.format(threads="\n".join(threads), first="\n".join(first))
-    return design.prog.text() + COMMON + chan + body + C_BENCH.format(bare="\n".join(bare)) + main_text(design.channels)
+    return design.prog.text() + COMMON + FILL + chan + body + C_BENCH.format(bare="\n".join(bare)) + main_text(design)
 
 
-def build_c(name, kind, design):
-    d = OUT / f"{name}-{kind}"
+def timed(text):
+    """The C in runs that counts the ticks and the calls of each module, and shows them at the end on stderr."""
+    parts = re.findall(r"t->awake_(\w+) = \(uint8_t\)eng_\w+_run\(", text)
+    for k, m in enumerate(parts):
+        text = re.sub(rf"(t->awake_{m} = \(uint8_t\)eng_{m}_run\(.*?\);)", rf"{{ uint64_t t0 = __rdtsc(); \1 ticks[{k}] += __rdtsc() - t0; calls[{k}]++; }}", text, count=1)
+    show = "".join(f'    fprintf(stderr, "{m} %llu %llu\\n", (unsigned long long)ticks[{k}], (unsigned long long)calls[{k}]);\n' for k, m in enumerate(parts))
+    head, tail = text.rsplit("    return 0; }", 1)
+    return f"#include <stdint.h>\n#include <x86intrin.h>\nstatic uint64_t ticks[{len(parts)}], calls[{len(parts)}];\n{head}{show}    return 0; }}{tail}"
+
+
+def show_parts(exe, d):
+    """How the time is divided among the modules, by the program of `timed`."""
+    r = subprocess.run([exe, "parts", "300"], cwd=d, capture_output=True, text=True, timeout=120, check=True)
+    rows = [(m, int(t), int(n)) for m, t, n in (x.split() for x in r.stderr.splitlines())]
+    total = sum(t for _, t, _ in rows)
+    print("    parts of c-gr: " + ", ".join(f"{m} {t / total:.1%} ({t / n:.0f} ticks/call)" for m, t, n in rows))
+
+
+def build_c(name, kind, design, parts=False):
+    d = OUT / f"{name}-{kind}{'-parts' if parts else ''}"
     d.mkdir(parents=True, exist_ok=True)
-    (d / "m.c").write_text(c_main(kind, design))
+    text = c_main(kind, design)
+    (d / "m.c").write_text(timed(text) if parts else text)
     run = [] if kind in ("c-g", "c-gr") else ["-I", rt.include_dir(), *map(str, rt.source_files())]
     r = subprocess.run(["gcc", "-O3", "-Wall", "-Wno-unused-function", "m.c", *run, "-o", "m", "-lm"], cwd=d, capture_output=True, text=True)
     (d / "build.log").write_text(r.stderr)
@@ -358,7 +387,7 @@ def build_c(name, kind, design):
 
 def build(job):
     name, kind, designs, buf = job
-    return build_c(name, kind, designs[kind]) if kind[0] == "c" else build_rtl(name, kind, designs["c-p"], buf)
+    return build_c(name, kind, designs[kind]) if kind[0] == "c" else build_rtl(name, kind, next(iter(designs.values())), buf)
 
 
 def measure(exe, kind, d, copies, ms):
@@ -384,38 +413,46 @@ def main():
     ap.add_argument("--copies", type=int, default=6)
     ap.add_argument("--ms", type=int, default=60, help="how long each copy repeats the input")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--parts", action="store_true", help="also show how the time of c-gr is divided among the modules")
     a = ap.parse_args()
-    if set(a.configs) - set(CONFIGS):
-        ap.error(f"configurations: {' '.join(CONFIGS)}")
+    if set(a.configs) - {*CONFIGS, *system.CONFIGS}:
+        ap.error(f"configurations: {' '.join([*CONFIGS, *system.CONFIGS])}")
     designs = {}
     for c in a.configs:
+        if beats := config(c)[0].get("beats"):
+            designs[c] = {"c-g": GDesign(c, RV_BUF=a.buf), "c-gr": RunDesign(c, room={b: a.room for b in beats}, RV_BUF=a.buf)}
+            continue
         p = Design(c, RV_BUF=a.buf)
         designs[c] = {"c-p": p, "c-g": GDesign(c, RV_BUF=a.buf), "c-pr": Design(c, room=a.room, RV_BUF=a.buf),
                       "c-gr": RunDesign(c, room={b: a.room for b in p.beats}, RV_BUF=a.buf)}
     with ThreadPoolExecutor(2) as ex:
-        jobs = [(c, k) for c in a.configs for k in a.only]
+        only = {c: [k for k in a.only if k in designs[c] or k == "rtl-g" or "c-p" in designs[c]] for c in a.configs}
+        jobs = [(c, k) for c in a.configs for k in only[c]]
         exes = dict(zip(jobs, ex.map(lambda j: build((*j, designs[j[0]], a.buf)), jobs)))
+        timers = {c: build_c(c, "c-gr", designs[c]["c-gr"], True) for c in a.configs} if a.parts else {}
     failed = False
     for c in a.configs:
         eng, dw, unal = config(c)
-        for inp, how in INPUTS.items():
+        for inp, how in eng.get("speed", INPUTS).items():
             d = OUT / f"{c}-in-{inp}"
             shutil.rmtree(d, ignore_errors=True)
             d.mkdir()
             stim = eng["stimulus"](random.Random(a.seed), dw, unal, **how, **NO_ZERO.get(c[:2], {}))
             for n, v in stim.items():
                 (d / f"{n}.in").write_text("".join(f"{i:x}\n" for i in v))
-            beats = max(map(len, stim.values()))
-            print(f"\n{c}, {inp}: {len(stim['desc'])} transfers, {beats} beats\n{'':8}{'ns/beat':>16}{'bench':>7}{'net':>7}{'ns/clock':>10}{'clocks/beat':>13}")
+            beats = eng["count"](stim, dw) if "count" in eng else max(map(len, stim.values()))
+            print(f"\n{c}, {inp}: {sum(len(v) for n, v in stim.items() if n.startswith('desc'))} transfers, {beats} beats\n{'':8}{'ns/beat':>16}{'bench':>7}{'net':>7}{'ns/clock':>10}{'clocks/beat':>13}")
             outs, clocks = {}, {}
-            for k in a.only:
+            for k in only[c]:
                 best, worst, bare, clocks[k] = measure(exes[c, k], k, d, a.copies, a.ms)
                 n = clocks[k]
                 print(f"{k:8}{best / beats:8.2f} ({worst / beats:5.1f}){bare / beats:7.2f}{(best - bare) / beats:7.2f}"
                       + (f"{best / n:10.2f}{n / beats:13.3f}" if n else ""), flush=True)
-                outs[k] = {ch.name: items(d / f"{ch.name}.{k}") for ch in designs[c]["c-p"].channels if ch.consumer.is_pins}
-            ref = next((k for k in a.only if k != "orig"), "orig")
-            for k in a.only:
+                outs[k] = {ch.name: items(d / f"{ch.name}.{k}") for ch in next(iter(designs[c].values())).channels if ch.consumer.is_pins}
+            ref = next((k for k in only[c] if k != "orig"), "orig")
+            if a.parts:
+                show_parts(timers[c], d)
+            for k in only[c]:
                 for n, v in outs[k].items():
                     if k == "orig" and c[:2] == "wr" and len(v) == len(outs[ref][n]) and v:
                         diff = sum(x != y for x, y in zip(v, outs[ref][n]))
