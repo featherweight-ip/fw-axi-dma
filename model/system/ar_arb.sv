@@ -22,18 +22,19 @@ module ar_arb #(parameter int N = 8, parameter int FIRST = 0) (
 
     // the first input after `last` that has a request
     function automatic idx_t next(input bit [N-1:0] has, input idx_t last);
-        idx_t k;
+        idx_t k, first;
         bit   found;
-        next  = last;
+        first = last;
         k     = last;
         found = 1'b0;
         for (int n = 0; n < N; n++) begin
             k = k == idx_t'(N - 1) ? '0 : k + idx_t'(1);
             if (!found && has[k]) begin
-                next  = k;
+                first = k;
                 found = 1'b1;
             end
         end
+        return first;
     endfunction
 
     wire idx_t pick = next(has, last);

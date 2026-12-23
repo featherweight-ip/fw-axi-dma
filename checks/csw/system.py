@@ -3,7 +3,8 @@
     python checks/csw/system.py [sys-32 sys-32u sys-64 sys-64u syslev-32 syslev-64u] [--seed N ..] [--stall N] [--buf N] [--mutants] [--runs [--room N ..]]
 
 The comparison in every clock is that of `gform.py`: one program with the C and the Verilated RTL, resets in the second pass.
-`syslev-*` is the same system with each engine in a module of its own that has another level inside (`rd_sys2_levels.sv`).
+`syslev-*` is the same system with each engine in a module of its own that has another level inside, and an arbiter
+and a router with arrays of channels as ports (`rd_sys2_levels.sv`).
 It would not see a mistake that both sides share, because both come from the same source. So what leaves each channel in the first
 pass is also compared with what this file computes from the descriptors and the memory alone: the bytes that count, `keep`, `last`,
 the ID, `dest` and `user` of each beat, and the status. Not checked here: which channel the arbiter serves first (only that C and RTL agree).
@@ -60,7 +61,7 @@ ENGINES["sys"] = dict(count=count, speed={"long": dict(big=(True, True)), "short
     "system/ar_arb2.sv", "system/ram_rd.sv", "system/r_route2.sv", "system/rd_sys2.sv"])
 # The same made of levels: other files, and the channels to the memory are an array.
 ENGINES["syslev"] = {**ENGINES["sys"], "top": "rd_sys2_levels", "beats": ["r[0]", "r[1]", "axis0", "axis1", "mem_r"],
-                     "files": [*ENGINES["sys"]["files"][:-1], "system/rd_front.sv", "system/rd_engine.sv", "system/rd_sys2_levels.sv"]}
+                     "files": [f.replace("_arb2", "_arb").replace("_route2", "_route") for f in ENGINES["sys"]["files"][:-1]] + ["system/rd_front.sv", "system/rd_engine.sv", "system/rd_sys2_levels.sv"]}
 CONFIGS = [*(f"sys-{dw}{u}" for dw in (32, 64) for u in ("", "u")), "syslev-32", "syslev-64u"]
 
 # (file, pattern, replacement). None may read an item that is not there: the RTL shows random data then, and both sides would differ.
@@ -73,6 +74,19 @@ MUTANTS = {
     "memory-beats": ("ram_rd.sv", r"left <= q\.ar\.len;", "left <= q.ar.len == 9 ? 8'd8 : q.ar.len;"),
     "memory-channel": ("ram_rd.sv", r"ch   <= q\.ch;", "ch   <= q.ar.len == 5 ? CHW'(0) : q.ch;"),
 }
+# The same bugs where the arbiter and the router have arrays of channels.
+ARRAYS = {
+    "arbiter-id": ("ar_arb.sv", r"CHW'\(FIRST \+ k\), ar", "CHW'(FIRST + (k == 1 && i[k % N].item.len == 3 ? 0 : k)), ar"),
+    "arbiter-item": ("ar_arb.sv", r"ar: i\[k % N\]\.item", "ar: i[0].has ? i[0].item : i[k % N].item"),
+    "router-channel": ("r_route.sv", r"o\[k % N\]\.load", "o[0].load"),
+}
+
+
+def planted_in(name, m):
+    """The bug ``m`` as (file, pattern, replacement) for this configuration."""
+    return (name.startswith("syslev") and ARRAYS.get(m)) or {**MUTANTS, **RUN_MUTANTS}[m]
+
+
 # For `--runs`: in the C, what an action sees of the action before it in the same clock.
 RUN_MUTANTS = {
     "arbiter-new-last": ("C", r"(?s)const uint8_t o_last = s->last;(.*?)    \} while \(fired", r"\n#define o_last s->last\n\g<1>\n#undef o_last\n    } while (fired"),
@@ -136,8 +150,9 @@ def check(name, a, seed):
 
 def plant(m, a, shared):
     """A planted bug, in the C or (``shared``) in both sides: (configuration, what was seen, whether that is what must see it)."""
-    seed, edit = a.seed[0], MUTANTS[m]
+    seed = a.seed[0]
     for name in a.configs:
+        edit = planted_in(name, m)
         x = prepare(name, options(a, seed), f"{m}-{'both' if shared else 'c'}")
         bad, wrong, _ = both(x, name, a, seed, edit, edit if shared else None)
         why = (bad or wrong or [None])[0]
@@ -196,8 +211,9 @@ def check_runs(name, a, seed):
 
 
 def plant_runs(m, a):
-    seed, edit, seen = a.seed[0], {**MUTANTS, **RUN_MUTANTS}[m], []
+    seed, seen = a.seed[0], []
     for name in a.configs:
+        edit = planted_in(name, m)
         _, rtl = rtl_items(name, a, seed, False)
         for n in a.room:
             diff, wrong, *_ = in_runs(name, a, seed, n, m, rtl, edit)

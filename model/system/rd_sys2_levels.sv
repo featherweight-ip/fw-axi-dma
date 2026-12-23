@@ -1,4 +1,5 @@
-// `rd_sys2.sv` made of levels: each engine is one part, `rd_engine`, and arrays of channels go to the memory.
+// `rd_sys2.sv` made of levels: each engine is one part, `rd_engine`, and arrays of channels go to the memory:
+// `ar_arb` and `r_route` have ports that are arrays.
 // Descriptors, AXIS and status are pins.
 // Define UNAL for unaligned transfers.
 module rd_sys2_levels
@@ -62,7 +63,7 @@ module rd_sys2_levels
     rv_if #(.T(sys_ar_t)) mem_ar (clk, rst);
     rv_if #(.T(sys_r_t))  mem_r  (clk, rst);
 
-    ar_arb2  arb   (.clk(clk), .rst(rst), .i0(ar[0]), .i1(ar[1]), .o(mem_ar));
-    ram_rd   ram   (.clk(clk), .rst(rst), .ar(mem_ar), .r(mem_r));
-    r_route2 route (.clk(clk), .rst(rst), .i(mem_r), .o0(r[0]), .o1(r[1]));
+    ar_arb  #(.N(2)) arb   (.clk(clk), .rst(rst), .i(ar), .o(mem_ar));
+    ram_rd           ram   (.clk(clk), .rst(rst), .ar(mem_ar), .r(mem_r));
+    r_route #(.N(2)) route (.clk(clk), .rst(rst), .i(mem_r), .o(r));
 endmodule
