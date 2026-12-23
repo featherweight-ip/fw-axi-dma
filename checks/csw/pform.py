@@ -229,14 +229,20 @@ DRAIN = """static zsp_frame_t *drain_{n}(zsp_timebase_t *tb, zsp_thread_t *th, i
     ch_{n}.getter = th; th->flags |= ZSP_THREAD_FLAGS_BLOCKED; return th->leaf; }}"""
 
 
+def sources(eng, form):
+    return [ROOT / "model" / f.replace("pform/", form + "/") for f in eng["files"]]
+
+
 class Design:
     """An engine of one configuration, read by the front end."""
+    form = "pform"
 
-    def __init__(self, name, edit=None):
+    def __init__(self, name, edit=None, **more):
+        """``edit``: a planted bug; ``more``: further defines."""
         eng, dw, unal = config(name)
         c, sm = pyslang.ast.Compilation(), pyslang.SourceManager()
-        head = "".join(f"`define {k} {v}\n" for k, v in defines(dw, unal).items())
-        for f in (ROOT / "model" / x for x in eng["files"]):
+        head = "".join(f"`define {k} {v}\n" for k, v in {**defines(dw, unal), **more}.items())
+        for f in sources(eng, self.form):
             t = f.read_text()
             if edit and edit[0] == f.name:
                 t = once(edit[1], edit[2], t, f.name)
@@ -250,19 +256,24 @@ class Design:
         cm = ChannelMapper(types.map_type)
         self.channels = cm.map(top)
         self.check(self.channels, cm)
-        self.prog = PformProgram(types.types)
-        self.ctype = {ch.name: self.prog.channel(ch.item_type, ch.capacity) for ch in self.channels}
         self.ports = {}                         # instance: {port: channel}
         for ch in self.channels:
             for e in (ch.producer, ch.consumer):
                 if not e.is_pins:
                     self.ports.setdefault(e.inst, {})[e.port] = ch.name
+        comps = {}
         for m in top.body:
             if m.kind == SK.Instance and m.name in self.ports and m.definition.name != RV_IF:
                 mm = ModuleMapper(types.map_type)
-                comp = mm.map(m)
-                self.check(comp, mm)
-                self.prog.process(f"eng_{m.name}", comp, {p: self.ctype[n] for p, n in self.ports[m.name].items()})
+                comps[m.name] = mm.map(m)
+                self.check(comps[m.name], mm)
+        self.generate(types.types, comps)
+
+    def generate(self, types, comps):
+        self.prog = PformProgram(types)
+        self.ctype = {ch.name: self.prog.channel(ch.item_type, ch.capacity) for ch in self.channels}
+        for inst, comp in comps.items():
+            self.prog.process(f"eng_{inst}", comp, {p: self.ctype[n] for p, n in self.ports[inst].items()})
 
     @staticmethod
     def check(result, mapper):
@@ -383,7 +394,7 @@ def build_rtl(name, design):
                     f'  always @(posedge clk) if (dut.{n}.xfer) $fdisplay(f_{n}, "%h", dut.{n}.data);')
     tb = TB.format(decl="\n".join(decl), top=eng["top"], pins="".join(pins), body="\n".join(body),
                    any=" || ".join(f"dut.{c.name}.xfer" for c in design.channels), finish="\n".join(finish))
-    files = [ROOT / "model" / x for x in eng["files"]]
+    files = sources(eng, design.form)
     ver = subprocess.run(["verilator", "--version"], capture_output=True, text=True, check=True).stdout
     key = hashlib.sha256("\0".join([ver, tb, *(f.read_text() for f in files)]).encode()).hexdigest()[:12]
     d = OUT / f"verilator-{name}-{key}"
@@ -461,20 +472,34 @@ def check(name, runtime, seed, stall, mutants):
     return bad + diff, count, caught, time.time() - t0
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+def arguments(doc):
+    ap = argparse.ArgumentParser(description=doc.split("\n")[0])
     ap.add_argument("configs", nargs="*", default=CONFIGS)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--stall", type=int, default=30, help="how often a pin stalls, in percent")
     ap.add_argument("--mutants", action="store_true")
     ap.add_argument("-j", type=int, default=2)
+    return ap
+
+
+def parse(ap):
     a = ap.parse_args()
     if set(a.configs) - set(CONFIGS):
         ap.error(f"configurations: {' '.join(CONFIGS)}")
+    return a
+
+
+def main():
+    a = parse(arguments(__doc__))
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="rt-", dir=OUT) as d, ThreadPoolExecutor(a.j) as ex:
         runtime = build_runtime(d)
         done = [(c, ex.submit(check, c, runtime, a.seed, a.stall, MUTANTS if a.mutants else ())) for c in a.configs]
+    return report(done)
+
+
+def report(done):
+    """Prints the results of (configuration, future of `check`); returns whether something is wrong."""
     failed, caught = False, {}
     for c, f in done:
         try:

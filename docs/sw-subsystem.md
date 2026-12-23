@@ -294,8 +294,8 @@ This path starts from Zuspec IR and does not touch any synthesis engine.
 | # | step | done when |
 |---|---|---|
 | 1 | P-form read engine to C, beat by beat (done: `checks/csw/pform.py`, by simulation) | contents equal the RTL's, aligned and unaligned, 32 and 64 bits |
-| 2 | G-form read engine to C, cycle level | every channel equal in every cycle, with random stalls |
-| 3 | Both on the write engine (P-form done: the same check, no change to the generator) | the same checks; no change to the generator that is special to one engine |
+| 2 | G-form read engine to C, cycle level (done, and the write engine too: `checks/csw/gform.py`, by simulation) | every channel equal in every cycle, with random stalls |
+| 3 | Both on the write engine (done: the same two checks, nothing in the generator is special to one engine) | the same checks; no change to the generator that is special to one engine |
 | 4 | Batching, both forms | contents unchanged. **Stop and review if one engine gains less than 10 times over Verilator** (the sketch's one channel: 21), taking the best of several copies of the simulator |
 | 5 | The assembly: new blocks and the subsystem top, with separately named channels and selection by `config`; an adapter from AXI pins to channels, so that the `verilog-axi` DMA can take the place of our engines | same memory and statuses for 1, 2, 4 and 8 channels, in Verilator and in C; in Verilator also with the `verilog-axi` DMA in the same place |
 | 6 | Transfer level: shared `mem` object with range claims, an accelerator for the copy channel, chosen by `config` | same memory and statuses as burst level at every "done"; planted conflicts are all reported |
