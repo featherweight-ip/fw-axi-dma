@@ -129,7 +129,7 @@ an item goes straight on, with no scheduler call.
 places in its channels allow for the most a round can use, and it keeps the loop's own test, so a `tlast` ends it as before. Nothing about the
 loop has to be proved: a round that might wait takes the ordinary way. The channels of the beats need room for this (64 items in our checks,
 where the RTL has 1 or 2), so an engine can be further ahead of its neighbour than in RTL: this is burst level, order and contents only. A `for`
-loop, or a channel without room for two rounds, stays beat by beat, and `PformProgram.loops` says so.
+loop, or a channel without room for four rounds, stays beat by beat, and `PformProgram.loops` says so.
 
 **G-form.** The form looks like RTL, but it says more, and three facts make it fast:
 
