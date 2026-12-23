@@ -290,7 +290,7 @@ This path starts from Zuspec IR and does not touch any synthesis engine.
 
 | # | step | done when |
 |---|---|---|
-| 1 | P-form read engine to C, beat by beat | contents equal the RTL's, aligned and unaligned, 32 and 64 bits |
+| 1 | P-form read engine to C, beat by beat (done: `checks/csw/pform.py`, by simulation) | contents equal the RTL's, aligned and unaligned, 32 and 64 bits |
 | 2 | G-form read engine to C, cycle level | every channel equal in every cycle, with random stalls |
 | 3 | Both on the write engine | the same checks; no change to the generator that is special to one engine |
 | 4 | Batching, both forms | contents unchanged. **Stop and review if one engine gains less than 10 times over Verilator** (the sketch's one channel: 21), taking the best of several copies of the simulator |

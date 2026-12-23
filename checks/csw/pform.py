@@ -1,0 +1,416 @@
+"""A P-form engine as C against its RTL: the same items, in the same order, on every channel.
+
+    python checks/csw/pform.py [rd-32 rd-32u rd-64 rd-64u ..] [--seed N] [--stall N] [--mutants]
+
+Both sides are made from the same source (`model/pform/`): the C by zuspec-fe-sv and zuspec-be-sw, the RTL by Verilator.
+Both get the same input files. The RTL gets them with random stalls on every pin; the C has no time. Compared: what
+enters each channel, also the ones inside the engine, and that both took all their input. `--mutants` plants bugs in
+the C side, one at a time; each must be caught in at least one of the configurations.
+
+Everything about an engine is in `ENGINES`; the rest works from the elaborated top. Output: `rundir/csw/pform/`."""
+import argparse
+import hashlib
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pyslang
+import zuspec.rt.core as rt
+from zuspec.be.sw.proc import PformProgram, ProcError
+from zuspec.fe.sv.channel_mapper import ChannelMapper
+from zuspec.fe.sv.config import SVToZuspecConfig
+from zuspec.fe.sv.error import ErrorReporter
+from zuspec.fe.sv.module_mapper import RV_IF, ModuleMapper
+from zuspec.fe.sv.type_mapper import TypeMapper
+
+ROOT = Path(__file__).resolve().parents[2]
+OUT = ROOT / "rundir/csw/pform"
+AW = 32
+SK = pyslang.ast.SymbolKind
+
+
+def pack(*fields):
+    """(value, width) pairs, the first one on top, as one number."""
+    v = 0
+    for x, w in fields:
+        v = v << w | x & (1 << w) - 1
+    return v
+
+
+def read_stimulus(rng, dw, unal, n=250):
+    """Descriptors, and exactly the R beats they need."""
+    strb, desc, beats = dw // 8, [], 0
+    edges = [k * strb + d for k in (1, 2, 15, 16, 17, 32) for d in (-1, 0, 1)]
+    for i in range(n):
+        size = rng.choice([rng.randint(1, 3 * strb), rng.choice(edges), rng.randint(1, 700)])
+        addr = rng.choice([rng.getrandbits(AW), rng.getrandbits(AW - 12) << 12 | 0x1000 - rng.randint(1, 200)])
+        if rng.random() < .2:                       # ends at the next 4 KB boundary, or a byte beside it
+            addr = addr & ~0xfff | 0x1000 - rng.randint(1, 80)
+            size = max(1, 0x1000 - (addr & (0xfff if unal else 0xfff & -strb)) + rng.randint(-1, 1))
+        if i == n // 2:
+            size, addr = 0x90003, 0xfffffff1        # the upper bits of the counters, and an address that wraps
+        desc.append(pack((addr, AW), (size, 20), (rng.getrandbits(8), 8), (rng.getrandbits(8), 8),
+                         (rng.getrandbits(8), 8), (rng.getrandbits(1), 1)))
+        beats += (size + (addr % strb if unal else 0) - 1) // strb + 1
+    resp = [0 if rng.random() < .99 else rng.randint(1, 3) for _ in range(beats)]
+    return {"desc": desc, "r": [pack((rng.getrandbits(dw), dw), (x, 2)) for x in resp]}
+
+
+ENGINES = {
+    "rd": dict(top="rd_eng_top", stimulus=read_stimulus,
+               files=["rv_if.sv", "rd_eng_top_types_pkg.sv", "pform/rd_addr.sv", "pform/rd_cmd_chan.sv",
+                      "pform/rd_data.sv", "pform/rd_eng_top.sv"]),
+}
+CONFIGS = [f"{e}-{dw}{u}" for e in ENGINES for dw in (32, 64) for u in ("", "u")]
+
+# Bugs planted on the C side: (engine or None for all, where, pattern, replacement). `where` is a source file, or "C" for
+# the generated text.
+MUTANTS = {
+    # in the model: what a wrong translation of one expression or statement would do
+    "4k-boundary": ("rd", "rd_addr.sv", r"if \(to_4k < burst\)", "if (to_4k + 1 < burst)"),
+    "ar-len-offset": ("rd", "rd_addr.sv", r"burst \+ off - 1", "burst - 1"),
+    "tkeep-shift": ("rd", "rd_data.sv", r"& \(OW\+1\)'\(STRB - 1\)", "& (OW+1)'(STRB - 2)"),
+    "sticky-error": ("rd", "rd_data.sv", r"rresp = 2'b00;", ""),
+    "bubble-beat": ("rd", "rd_data.sv", r"save = b\.data;", ""),
+    "one-beat-less": ("rd", "rd_data.sv", r"out_left = c\.out_cycles;", "out_left = c.out_cycles - 1;"),
+    "status-twice": ("rd", "rd_data.sv", r"sts\.put\(st\);", "sts.put(st); sts.put(st);"),
+    "beat-not-taken": ("rd", "rd_data.sv", r"cmd\.get\(c\);", "cmd.get(c); if (c.in_cycles == 7) c.in_cycles = 6;"),
+    # in the generated C: the channels, the waits, the widths
+    "ring-order": (None, "C", r"c->r = c->r \+ 1 == 3 \? 0 : c->r \+ 1;", "c->r = c->r == 0 ? 2 : c->r - 1;"),
+    "full-ignored": (None, "C", r"n == 3\)", "n == 4)"),
+    "empty-ignored": (None, "C", r"n == 0\) \{", "n == 9) {"),
+    "no-wake": (None, "C", r"c->getter = 0; zsp_timebase_schedule\(tb, t\);", ""),
+    "counter-width": ("rd", "C", r"(l->left = [^;]*?)0xfffffull", r"\g<1>0x7ffffull"),
+    "address-width": ("rd", "C", r"(l->addr = \(+uint64_t\)l->addr\) \+ [^;]*?)0xffffffffull", r"\g<1>0x7fffffffull"),
+}
+
+
+def config(name):
+    e, w = name.split("-")
+    return ENGINES[e], int(w.rstrip("u")), w.endswith("u")
+
+
+def defines(dw, unal):
+    return {"DW": dw, "AW": AW, **({"UNAL": 1} if unal else {})}
+
+
+def once(pattern, new, text, what):
+    text, n = re.subn(pattern, new, text, count=1)
+    if n != 1:
+        raise SystemExit(f"{what}: the text to change is not there")
+    return text
+
+
+# ---- the C side
+
+HARNESS = """
+#include <stdio.h>
+#include <stdlib.h>
+#include "zsp_alloc.h"
+typedef unsigned __int128 u128;
+{channels}
+static struct {{ const void *chan; FILE *f; u128 (*pack)(const void *); }} logs[{count}];
+static void put_hex(FILE *f, u128 v) {{ fprintf(f, "%llx%016llx\\n", (unsigned long long)(v >> 64), (unsigned long long)v); }}
+static void on_push(const void *c, const void *item) {{
+    static long pushes;
+    if (++pushes > 20000000) {{ fprintf(stderr, "runaway\\n"); exit(3); }}
+    for (int i = 0; i < {count}; i++) if (logs[i].chan == c) {{ put_hex(logs[i].f, logs[i].pack(item)); return; }}
+    abort(); }}
+{packs}
+static int get_hex(FILE *f, u128 *v) {{
+    char s[80]; *v = 0;
+    if (!fgets(s, sizeof(s), f)) return 0;
+    for (char *p = s; *p > ' '; p++) *v = *v << 4 | (u128)(*p <= '9' ? *p - '0' : *p - 'a' + 10);
+    return 1; }}
+static zsp_frame_t *start(zsp_thread_t *th, zsp_task_func f) {{
+    zsp_frame_t *r = zsp_timebase_alloc_frame(th, 8, f); r->idx = 1; return r; }}
+{ends}
+static FILE *file(const char *name, const char *ext, const char *mode) {{
+    char s[200]; snprintf(s, sizeof(s), "%s.%s", name, ext);
+    FILE *f = fopen(s, mode); if (!f) {{ perror(s); exit(2); }} return f; }}
+int main(void) {{
+    zsp_alloc_t al; zsp_timebase_t tb;
+{setup}
+    zsp_alloc_malloc_init(&al); zsp_timebase_init(&tb, &al, ZSP_TIME_NS);
+{threads}
+    while (zsp_timebase_run(&tb)) ;
+{finish}
+    return 0; }}
+"""
+FEED = """static FILE *in_{n};
+static zsp_frame_t *feed_{n}(zsp_timebase_t *tb, zsp_thread_t *th, int idx, va_list *a) {{
+    u128 v; (void)a;
+    if (!idx) return start(th, feed_{n});
+    while (ch_{n}.n < {cap}) {{
+        if (!get_hex(in_{n}, &v)) return zsp_timebase_return(th, 0);
+        ch_{n}.q[ch_{n}.w] = {unpack}; {c}_push(tb, &ch_{n}); }}
+    ch_{n}.putter = th; th->flags |= ZSP_THREAD_FLAGS_BLOCKED; return th->leaf; }}"""
+DRAIN = """static zsp_frame_t *drain_{n}(zsp_timebase_t *tb, zsp_thread_t *th, int idx, va_list *a) {{
+    (void)a;
+    if (!idx) return start(th, drain_{n});
+    while (ch_{n}.n) {c}_pop(tb, &ch_{n});
+    ch_{n}.getter = th; th->flags |= ZSP_THREAD_FLAGS_BLOCKED; return th->leaf; }}"""
+
+
+class Design:
+    """An engine of one configuration, read by the front end."""
+
+    def __init__(self, name, edit=None):
+        eng, dw, unal = config(name)
+        c, sm = pyslang.ast.Compilation(), pyslang.SourceManager()
+        head = "".join(f"`define {k} {v}\n" for k, v in defines(dw, unal).items())
+        for f in (ROOT / "model" / x for x in eng["files"]):
+            t = f.read_text()
+            if edit and edit[0] == f.name:
+                t = once(edit[1], edit[2], t, f.name)
+            c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(f'{head}`line 1 "{f}" 0\n{t}', sm, str(f)))
+        errs = [d for d in c.getAllDiagnostics() if d.isError()]
+        if errs:
+            raise SystemExit(pyslang.DiagnosticEngine.reportAll(sm, errs))
+        self.keep = c
+        top = next(t for t in c.getRoot().topInstances if t.name == eng["top"])
+        types = TypeMapper(SVToZuspecConfig(), ErrorReporter())
+        cm = ChannelMapper(types.map_type)
+        self.channels = cm.map(top)
+        self.check(self.channels, cm)
+        self.prog = PformProgram(types.types)
+        self.ctype = {ch.name: self.prog.channel(ch.item_type, ch.capacity) for ch in self.channels}
+        self.ports = {}                         # instance: {port: channel}
+        for ch in self.channels:
+            for e in (ch.producer, ch.consumer):
+                if not e.is_pins:
+                    self.ports.setdefault(e.inst, {})[e.port] = ch.name
+        for m in top.body:
+            if m.kind == SK.Instance and m.name in self.ports and m.definition.name != RV_IF:
+                mm = ModuleMapper(types.map_type)
+                comp = mm.map(m)
+                self.check(comp, mm)
+                self.prog.process(f"eng_{m.name}", comp, {p: self.ctype[n] for p, n in self.ports[m.name].items()})
+
+    @staticmethod
+    def check(result, mapper):
+        if result is None:
+            raise SystemExit("\n".join(map(str, mapper.reporter.errors)))
+
+    def width(self, ch):
+        return self.ctype[ch.name].item.width
+
+    def c_text(self):
+        t, ct = self.prog.types, self.ctype
+        conv = lambda f, c, v: f(c.item, v) if c.item.struct else v
+        ends, threads = [], []
+        setup = [f'    logs[{i}].chan = &ch_{c.name}; logs[{i}].f = file("{c.name}", "c", "w"); logs[{i}].pack = pack_{c.name};'
+                 for i, c in enumerate(self.channels)]
+        for ch in self.channels:
+            c = ct[ch.name]
+            if ch.producer.is_pins:
+                ends.append(FEED.format(n=ch.name, cap=c.capacity, c=c.c_name, unpack=conv(t.unpack, c, "v")))
+                setup.append(f'    in_{ch.name} = file("{ch.name}", "in", "r");')
+                threads.append(f"    zsp_timebase_thread_create(&tb, feed_{ch.name}, 0);")
+            if ch.consumer.is_pins:
+                ends.append(DRAIN.format(n=ch.name, c=c.c_name))
+                threads.append(f"    zsp_timebase_thread_create(&tb, drain_{ch.name}, 0);")
+        for inst, ports in self.ports.items():
+            setup.append(f"    eng_{inst}_ports_t p_{inst} = {{" + ", ".join(f".{p} = &ch_{n}" for p, n in ports.items()) + "};")
+            threads.append(f"    zsp_timebase_thread_create(&tb, eng_{inst}, 0, &p_{inst});")
+        packs = "\n".join(f"static u128 pack_{c.name}(const void *p) {{ const {t.store(ct[c.name].item)} *v = p; "
+                          f"return {conv(t.pack, ct[c.name], '*v')}; }}" for c in self.channels)
+        finish = "\n".join(f'    if (ch_{c.name}.n) printf("left {c.name} %u\\n", ch_{c.name}.n);'
+                           + (f'\n    if (fgetc(in_{c.name}) != EOF) printf("unread {c.name}\\n");' if c.producer.is_pins else "")
+                           for c in self.channels)
+        return ("static void on_push(const void *c, const void *item);\n#define ZSP_ON_PUSH on_push\n"
+                + self.prog.text() + HARNESS.format(
+            channels="\n".join(f"static {ct[c.name].c_name} ch_{c.name};" for c in self.channels), count=len(self.channels),
+            packs=packs, ends="\n".join(ends), setup="\n".join(setup), threads="\n".join(threads), finish=finish))
+
+
+def run_c(d, design, edit=None):
+    """Builds and runs the C in folder ``d``, which has the input files. Returns its complaints."""
+    text = design.c_text()
+    if edit and edit[0] == "C":
+        text = once(edit[1], edit[2], text, "C")
+    (d / "m.c").write_text(text)
+    r = subprocess.run(["gcc", "-O1", "-Wall", "-g", "-fsanitize=undefined,address",
+                        "-fno-sanitize-recover=all", "-I", rt.include_dir(), "m.c", *map(str, rt.source_files()), "-o", "m", "-lm"],
+                       cwd=d, capture_output=True, text=True)
+    (d / "gcc.log").write_text(r.stderr)
+    if r.returncode:
+        raise SystemExit(f"gcc: {d}/gcc.log\n{r.stderr[:1500]}")
+    try:
+        r = subprocess.run(["./m"], cwd=d, capture_output=True, text=True, timeout=60, env={"ASAN_OPTIONS": "detect_leaks=0"})
+    except subprocess.TimeoutExpired:
+        return ["the C does not end"]
+    return r.stdout.splitlines() + ([f"the C stops with {r.returncode}: {r.stderr[:300]}"] if r.returncode else [])
+
+
+# ---- the RTL side
+
+TB = """module tb;
+  bit clk, rst = 1; int stall, idle;
+  always #5 clk = !clk;
+  initial begin
+    if (!$value$plusargs("stall=%d", stall)) stall = 0;
+    repeat (5) @(posedge clk);
+    rst <= 0;
+  end
+{decl}
+  {top} dut (.clk(clk), .rst(rst){pins});
+{body}
+  always @(posedge clk) begin
+    idle <= ({any}) ? 0 : idle + 1;
+    if (idle == 1000) begin
+{finish}
+      $finish;
+    end
+  end
+endmodule
+"""
+DRIVE = """  int in_{n}; bit end_{n}; bit [{w}-1:0] v_{n};
+  initial in_{n} = $fopen("{n}.in", "r");
+  always @(posedge clk)
+    if (rst) {valid} <= 0;
+    else if (!{valid} || {ready}) begin
+      {valid} <= 0;
+      if (!end_{n} && $urandom_range(99) >= stall) begin
+        if ($fscanf(in_{n}, "%h", v_{n}) == 1) begin {valid} <= 1; {data} <= v_{n}; end
+        else end_{n} = 1;
+      end
+    end"""
+
+
+def build_rtl(name, design):
+    eng, dw, unal = config(name)
+    decl, pins, body, finish = [], [], [], []
+    for ch in design.channels:
+        n, w = ch.name, design.width(ch)
+        for e in (ch.producer, ch.consumer):
+            if e.is_pins:
+                p = e.pins
+                decl.append(f"  bit {p['valid']}, {p['ready']}; bit [{w}-1:0] {p['data']};")
+                pins += [f", .{x}({x})" for x in p.values()]
+        if ch.producer.is_pins:
+            body.append(DRIVE.format(n=n, w=w, **ch.producer.pins))
+            finish.append(f'      if (!end_{n} || {ch.producer.pins["valid"]}) $display("unread {n}");')
+            finish.append(f'      if (dut.{n}.has) $display("left {n}");')
+        if ch.consumer.is_pins:
+            body.append(f"  always @(posedge clk) {ch.consumer.pins['ready']} <= $urandom_range(99) >= stall;")
+        body.append(f'  int f_{n}; initial f_{n} = $fopen("{n}.rtl", "w");\n'
+                    f'  always @(posedge clk) if (dut.{n}.xfer) $fdisplay(f_{n}, "%h", dut.{n}.data);')
+    tb = TB.format(decl="\n".join(decl), top=eng["top"], pins="".join(pins), body="\n".join(body),
+                   any=" || ".join(f"dut.{c.name}.xfer" for c in design.channels), finish="\n".join(finish))
+    files = [ROOT / "model" / x for x in eng["files"]]
+    ver = subprocess.run(["verilator", "--version"], capture_output=True, text=True, check=True).stdout
+    key = hashlib.sha256("\0".join([ver, tb, *(f.read_text() for f in files)]).encode()).hexdigest()[:12]
+    d = OUT / f"verilator-{name}-{key}"
+    if not (d / "ok").exists():
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "tb.sv").write_text(tb)
+        r = subprocess.run(["verilator", "--binary", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style", "-Wno-MULTIDRIVEN",
+                            "-CFLAGS", "-O1", "-j", "1", "--Mdir", str(d / "obj"), "-o", "simv",
+                            *(f"-D{k}={v}" for k, v in defines(dw, unal).items()), *map(str, files), str(d / "tb.sv"),
+                            "--top-module", "tb"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        (d / "build.log").write_text(r.stdout)
+        if r.returncode:
+            raise SystemExit(f"Verilator: {d}/build.log\n" + "\n".join(r.stdout.splitlines()[-8:]))
+        (d / "ok").touch()
+    return d / "obj/simv"
+
+
+def run_rtl(d, simv, seed, stall):
+    r = subprocess.run([simv, f"+verilator+seed+{seed}", f"+stall={stall}"], cwd=d, capture_output=True, text=True, timeout=600)
+    bad = [x for x in r.stdout.splitlines() if x and not x.startswith(("- ", "- S"))]
+    return bad + ([f"the simulation stops with {r.returncode}: {r.stderr[:300]}"] if r.returncode else [])
+
+
+# ---- the comparison
+
+def items(path):
+    return [int(x, 16) for x in path.read_text().split()]
+
+
+def compare(design, rtl, d):
+    """The first difference of each channel, and the number of items of each."""
+    bad, count = [], {}
+    for ch in design.channels:
+        a, b = rtl[ch.name], items(d / f"{ch.name}.c")
+        count[ch.name] = len(a)
+        if not a:
+            bad.append(f"{ch.name}: no items at all: nothing was compared")
+        elif a != b:
+            i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+            show = lambda s: f"{s[i]:x}" if i < len(s) else "nothing"
+            bad.append(f"{ch.name}: item {i}: RTL {show(a)}, C {show(b)} ({len(a)} and {len(b)} items)")
+    return bad, count
+
+
+def check(name, seed, stall, mutants):
+    t0 = time.time()
+    design = Design(name)
+    eng, dw, unal = config(name)
+    stim = eng["stimulus"](random.Random(seed), dw, unal)
+    d = OUT / f"{name}-s{seed}"
+
+    def fresh(sub):
+        x = d / sub
+        x.mkdir(parents=True, exist_ok=True)
+        for f in x.iterdir():
+            f.unlink()
+        for n, v in stim.items():
+            (x / f"{n}.in").write_text("".join(f"{i:x}\n" for i in v))
+        return x
+    base = fresh("same")
+    bad = run_rtl(base, build_rtl(name, design), seed, stall)
+    rtl = {c.name: items(base / f"{c.name}.rtl") for c in design.channels}
+    bad = [f"RTL: {x}" for x in bad] + [f"C: {x}" for x in run_c(base, design)]
+    diff, count = compare(design, rtl, base)
+    caught = {}
+    for m in mutants:
+        engine, *edit = MUTANTS[m]
+        if engine in (None, name.split("-")[0]):
+            x = fresh(m)
+            md = Design(name, edit)
+            why = run_c(x, md, edit)
+            caught[m] = (why + compare(md, rtl, x)[0] or [None])[0]
+            if caught[m]:
+                shutil.rmtree(x)        # 10 to 30 MB each; one that is not caught stays, to look at
+    return bad + diff, count, caught, time.time() - t0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("configs", nargs="*", default=CONFIGS)
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--stall", type=int, default=30, help="percent of the cycles in which a pin stalls")
+    ap.add_argument("--mutants", action="store_true")
+    ap.add_argument("-j", type=int, default=2)
+    a = ap.parse_args()
+    if set(a.configs) - set(CONFIGS):
+        ap.error(f"configurations: {' '.join(CONFIGS)}")
+    with ThreadPoolExecutor(a.j) as ex:
+        done = [(c, ex.submit(check, c, a.seed, a.stall, MUTANTS if a.mutants else ())) for c in a.configs]
+    failed, caught = False, {}
+    for c, f in done:
+        try:
+            bad, count, got, secs = f.result()
+        except ProcError as e:
+            bad, count, got, secs = [str(e)], {}, {}, 0
+        failed |= bool(bad)
+        print(f"{c}: {'DIFFERENT' if bad else 'same'}: {', '.join(f'{n} {k}' for n, k in count.items())} ({secs:.0f} s)")
+        for x in bad:
+            print(f"    {x}")
+        for m, why in got.items():
+            caught.setdefault(m, []).append((c, why))
+    for m, rs in caught.items():
+        hit = [(c, why) for c, why in rs if why]
+        failed |= not hit
+        print(f"planted {m}: " + (f"caught in {len(hit)} of {len(rs)}; {hit[0][0]}: {hit[0][1].strip()[:150]}" if hit else "NOT CAUGHT"))
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())
