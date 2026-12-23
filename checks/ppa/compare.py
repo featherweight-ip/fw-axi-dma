@@ -1,6 +1,6 @@
 """One table of hand-written and Zuspec-lowered engines: area, shortest period and cycles, all made here with one flow.
 
-  python checks/ppa/compare.py [design ...] [--dw 32|64] [--aw 32] [--side rd|wr] [--bench | --place [--clock <ns> ...]] [-j 2] [-v]
+  python checks/ppa/compare.py [design ...] [--dw 32|64] [--unal] [--aw 32] [--side rd|wr] [--bench | --place [--clock <ns> ...]] [-j 2] [-v]
       all of them, nothing kept: 4 min and lowering
 
 Designs: orig (verilog-axi), orig4, orig8 (the same with every FIFO cut
@@ -10,7 +10,8 @@ for each variant of lower.py, such as lower:safe or lower:safe-17a.
 
 Area and period: run.measure, synthesis only, median and range of its `fast` recipes. Cycles: latency.sv and latency_wr.sv, one
 engine alone, no stalls. --bench adds the whole DMA in bench/run.py (3 seeds with pauses; +awaitw and +rout=1 for hangs): cycles
-summed over the normal runs, and how many runs have the original's trace. Aligned transfers only.
+summed over the normal runs, and how many runs have the original's trace.
+--unal: engines built for unaligned transfers; without it, for aligned ones only.
 --side measures one engine only, in half the time: for a lowering option that touches only that one.
 --place prints area and period after placement instead (place.py: 5 recipes at 2 utilizations, about 1 min per engine), and compares every
 design with the first one run by run; a change counts only if all runs agree on its sign.
@@ -44,12 +45,15 @@ def bench():
     return m
 
 
-def orig(name, side, base):
+def orig(name, side, base, unal=False):
     """The original engine with our pins as one file; its module is renamed, because the bench's shell has the same name."""
     core = (run.PKG / f"verilog-axi/rtl/axi_dma_{side}.v").read_text()
     if depth := name[4:]:
         core, n = re.subn(r"(FIFO_ADDR_WIDTH = )5;", rf"\g<1>{int(depth).bit_length() - 1};", core)
         assert n == {"rd": 1, "wr": 2}[side], n
+    if unal:
+        core, n = re.subn(r"(parameter ENABLE_UNALIGNED = )0", r"\g<1>1", core)
+        assert n == 1, n
     mod = f"axi_dma_{side}"
     text = core.replace(f"module {mod} ", f"module {mod}_core ") + "\n" + \
         (run.ORIG / f"{side}_eng_top.sv").read_text().replace(f"    {mod} #(", f"    {mod}_core #(")
@@ -62,21 +66,21 @@ def orig(name, side, base):
     return [f]
 
 
-def sources(ex, names, aw, dw, base, sides=("rd", "wr")):
+def sources(ex, names, aw, dw, base, sides=("rd", "wr"), unal=False):
     """{(design, side): files that replace the G-form's}."""
     res, low = {}, {}
     if "both" in names:
-        made = run.make(ex, ["rd_both", "wr_both"], [f"AW={aw}", f"DW={dw}"], base)
+        made = run.make(ex, ["rd_both", "wr_both"], [f"AW={aw}", f"DW={dw}", *["UNAL"] * unal], base)
         res = {("both", s): made[f"{s}_both"][1] for s in ("rd", "wr")}
     with ProcessPoolExecutor(2) as px:
         for n in names:
             for s in sides:
                 if n.startswith("lower:"):
-                    low[n, s] = px.submit(lower.attempt, (n[6:], s, dw, aw, False))
+                    low[n, s] = px.submit(lower.attempt, (n[6:], s, dw, aw, unal))
                 elif n in ("orig", "orig2", "orig4", "orig8"):
-                    res[n, s] = orig(n, s, base)
-                elif n == "a2gr":    # one aligned text for all widths: it takes them from the types package, ours here
-                    d = HAND / f"p.{'eng' if s == 'rd' else 'wr'}-emit"
+                    res[n, s] = orig(n, s, base, unal)
+                elif n == "a2gr":    # one text for all widths: it takes them from the types package, ours here
+                    d = HAND / f"p.{'eng' if s == 'rd' else 'wr'}{'-u' * unal}-emit"
                     res[n, s] = [d / f"{m}.sv" for m in run.MODS[s]]
                 elif n == "gform":
                     res[n, s] = []
@@ -159,6 +163,7 @@ def main():
     p.add_argument("design", nargs="*", default=ALL, metavar="design", help=", ".join(ALL))
     p.add_argument("--aw", type=int, default=32)
     p.add_argument("--dw", type=int, default=32, choices=(32, 64))
+    p.add_argument("--unal", action="store_true")
     p.add_argument("--side", choices=("rd", "wr"))
     p.add_argument("--bench", action="store_true")
     p.add_argument("--place", action="store_true")
@@ -173,10 +178,11 @@ def main():
     if a.clock and not a.place:
         p.error("--clock needs --place")
     sides = (a.side,) if a.side else ("rd", "wr")
-    defs, base = [f"AW={a.aw}", f"DW={a.dw}"], OUT / f"a{a.aw}d{a.dw}"
+    cfg = f"{a.dw}{'u' * a.unal}"
+    defs, base = [f"AW={a.aw}", f"DW={a.dw}", *["UNAL"] * a.unal], OUT / f"a{a.aw}d{cfg}"
     base.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(a.jobs) as ex:
-        src = sources(ex, a.design, a.aw, a.dw, base, sides)
+        src = sources(ex, a.design, a.aw, a.dw, base, sides, a.unal)
         jobs = {k: (f"{k[1]}_{k[0].replace(':', '_')}", k[1], src[k], f"{k[1]}_eng_top", defs, base) for s in sides for n in a.design
                 for k in [(n, s)]}
         syn = {k: ex.submit(kept, "measure", j, run.measure) for k, j in jobs.items()}
@@ -187,10 +193,10 @@ def main():
         lat = {k: ex.submit(kept, "cycles", j, run.cycles) for k, j in jobs.items()}
         if a.bench:
             b = bench()
-            runs = {n: ex.submit(b.one, "gform", f"dw{a.dw}", [1, 2, 3], strict=True, aw=a.aw,
+            runs = {n: ex.submit(b.one, "gform", f"dw{cfg}", [1, 2, 3], strict=True, aw=a.aw,
                                  swap=[*src[n, "rd"], *src[n, "wr"]]) for n in a.design}
-            ref = b.one("orig", f"dw{a.dw}", [1, 2, 3], strict=True, aw=a.aw)
-        print(f"AW={a.aw} DW={a.dw}, synthesis only, no placement. Median (range) of {len(run.KS)} fast recipes")
+            ref = b.one("orig", f"dw{cfg}", [1, 2, 3], strict=True, aw=a.aw)
+        print(f"AW={a.aw} DW={a.dw}{', unaligned' * a.unal}, synthesis only, no placement. Median (range) of {len(run.KS)} fast recipes")
         for s in sides:
             heads = [" ".join(x[:-1]) for x in lat[a.design[0], s].result()]
             print(f"\n{s:16}{'area um2':>23}{'flops':>7}{'period ns':>20}" + "".join(f"{h:>17}" for h in heads))
