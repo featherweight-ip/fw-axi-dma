@@ -178,8 +178,8 @@ def config(name):
     return ENGINES[e], int(w.rstrip("u")), w.endswith("u")
 
 
-def defines(dw, unal):
-    return {"DW": dw, "AW": AW, **({"UNAL": 1} if unal else {})}
+def defines(eng, dw, unal):
+    return {**eng.get("defines", {}), "DW": dw, "AW": AW, **({"UNAL": 1} if unal else {})}
 
 
 def once(pattern, new, text, what):
@@ -272,7 +272,7 @@ class Design:
         self.room = room
         eng, dw, unal = config(name)
         c, sm = pyslang.ast.Compilation(), pyslang.SourceManager()
-        head = "".join(f"`define {k} {v}\n" for k, v in {**defines(dw, unal), **more}.items())
+        head = "".join(f"`define {k} {v}\n" for k, v in {**defines(eng, dw, unal), **more}.items())
         for f in sources(eng, self.form):
             t = f.read_text()
             if edit and edit[0] == f.name:
@@ -464,7 +464,7 @@ def build_rtl(name, design, edit=None):
             files = [d / f.name if f.name == edit[0] else f for f in files]
         r = subprocess.run(["verilator", "--binary", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style", "-Wwarn-MULTIDRIVEN",
                             "-CFLAGS", "-O1", "-j", "1", "--Mdir", str(d / "obj"), "-o", "simv",
-                            *(f"-D{k}={v}" for k, v in defines(dw, unal).items()), *map(str, files), str(d / "tb.sv"),
+                            *(f"-D{k}={v}" for k, v in defines(eng, dw, unal).items()), *map(str, files), str(d / "tb.sv"),
                             "--top-module", "tb"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         (d / "build.log").write_text(r.stdout)
         if r.returncode:

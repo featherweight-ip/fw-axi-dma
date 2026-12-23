@@ -199,7 +199,7 @@ def build_rtl(name, kind, design, buf):
     # the options of bench/sizing/run.sh
     cmd = ["verilator", "--cc", "--exe", "--build", "-j", "1", "-O3", "--x-assign", "fast", "--x-initial", "fast", "--no-assert", "--no-timing" if kind == "orig" else "--timing",
            "-Wno-fatal", "-Wno-lint", "-Wno-style", "-Wno-MULTIDRIVEN", "-CFLAGS", "-O3", "-MAKEFLAGS", "OPT_FAST=-O3",
-           "--top-module", eng["top"], *(f"-D{k}={v}" for k, v in {**defines(dw, unal), "RV_BUF": buf}.items()), "--Mdir", "obj", "-o", "../m", *src]
+           "--top-module", eng["top"], *(f"-D{k}={v}" for k, v in {**defines(eng, dw, unal), "RV_BUF": buf}.items()), "--Mdir", "obj", "-o", "../m", *src]
     ver = subprocess.run(["verilator", "--version"], capture_output=True, text=True, check=True).stdout
     d = OUT / f"{name}-{kind}-{hashlib.sha256(repr((ver, cmd, src)).encode()).hexdigest()[:12]}"
     if not (d / "ok").exists():

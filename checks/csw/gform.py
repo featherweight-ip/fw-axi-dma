@@ -265,7 +265,7 @@ def build_rtl(name, design, buf, edit=None):
             files = [d / f.name if f.name == edit[0] else f for f in files]
         r = subprocess.run(["verilator", "--cc", "--exe", "--build", "--assert", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style", "-Wno-MULTIDRIVEN",
                             "-CFLAGS", f"-O1 -I{d}", "-j", "1", "--Mdir", str(d / "obj"), "-o", "../rtl.o", "-LDFLAGS", "-r -nostdlib",
-                            *(f"-D{k}={v}" for k, v in {**defines(dw, unal), "RV_BUF": buf}.items()), "-DRV_IF_POISON", *map(str, files),
+                            *(f"-D{k}={v}" for k, v in {**defines(eng, dw, unal), "RV_BUF": buf}.items()), "-DRV_IF_POISON", *map(str, files),
                             str(d / "tb.sv"), str(d / "main.cpp"), "--top-module", "tb"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         (d / "build.log").write_text(r.stdout)
         if r.returncode:

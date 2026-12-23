@@ -6,7 +6,8 @@ The comparison in every clock is that of `gform.py`: one program with the C and 
 `syslev-*` is the same system with each engine in a module of its own that has another level inside, and an arbiter
 and a router with arrays of channels as ports (`rd_sys2_levels.sv`). `syswr-*`: two write engines that store to one memory
 (`wr_sys2.sv`); its jobs, contents and planted bugs are in `syswr.py`, and the memory at the end is compared too.
-`copy-*`: one copy channel, jobs in and `done` out, with a memory that it reads and writes (`copy_sys1.sv`, `syscopy.py`).
+`copy-*`: one copy channel, jobs in and `done` out, with a memory that it reads and writes (`copy_sys.sv`, `syscopy.py`).
+`copy2-*`, `copy4-*`, `copy8-*`: 2, 4 and 8 of them that share the memory; so far only with `--pform`, where the G-form RTL is checked too.
 It would not see a mistake that both sides share, because both come from the same source. So what leaves each channel in the first
 pass is also compared with what this file computes from the descriptors and the memory alone: the bytes that count, `keep`, `last`,
 the ID, `dest` and `user` of each beat, and the status. Not checked here: which channel the arbiter serves first (only that C and RTL agree).
@@ -74,6 +75,7 @@ CONFIGS = [*(f"sys-{dw}{u}" for dw in (32, 64) for u in ("", "u")), "syslev-32",
 WRITE = ["syswr-32", "syswr-64u"]
 COPY = ["copy-32", "copy-32u", "copy-64", "copy-64u"]
 ALL = [*CONFIGS, *WRITE, *COPY]
+MANY = [f"copy{n}-{w}" for n in (2, 4, 8) for w in ("32", "32u", "64", "64u")]        # not in ALL: many builds, and only `--pform`
 
 # (file, pattern, replacement). None may read an item that is not there: the RTL shows random data then, and both sides would differ.
 MUTANTS = {
@@ -329,8 +331,10 @@ def main():
     ap.add_argument("--room", type=int, nargs="+", default=[0, 64], help="with --runs: items in the channels of the beats; 0: as in the RTL")
     ap.add_argument("-j", type=int, default=2)
     a = ap.parse_args()
-    if set(a.configs) - set(ALL):
-        ap.error(f"configurations: {' '.join(ALL)}")
+    if set(a.configs) - {*ALL, *MANY}:
+        ap.error(f"configurations: {' '.join([*ALL, *MANY])}")
+    if set(a.configs) & set(MANY) and not a.pform:
+        ap.error("several copy channels: only with --pform")
     if a.runs and a.pform:
         ap.error("--runs or --pform, not both")
     if a.runs:
