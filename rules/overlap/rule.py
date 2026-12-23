@@ -1,4 +1,6 @@
 """Let action $b start before the action that sets $f is done: drop $f from its guard."""
+import dataclasses as dc
+
 from check import Cond
 from skeleton import Unsupported, kind
 from stream import Refuse, prove_overlap, setter, uses
@@ -12,8 +14,18 @@ ASSUMES = ["the environment's items do not depend on timing, or on the order bet
 
 def opposed(g, h):
     """One guard has `x` and the other `!x`, so the two actions are never enabled together."""
-    pos, neg = ([repr(t) for t in x if not is_not(t)] for x in (g, h)), ([repr(t.operand) for t in x if is_not(t)] for x in (h, g))
+    pos, neg = ([shape(t) for t in x if not is_not(t)] for x in (g, h)), ([shape(t.operand) for t in x if is_not(t)] for x in (h, g))
     return any(set(p) & set(n) for p, n in zip(pos, neg))
+
+
+def shape(x):
+    """An expression without where it stands in the file: the same term in two guards has the same shape."""
+    if isinstance(x, (list, tuple)):
+        return tuple(map(shape, x))
+    if dc.is_dataclass(x):
+        return kind(x), *(shape(getattr(x, f.name)) for f in dc.fields(x)
+                          if f.name not in ("loc", "doc", "doc_trailing", "provenance", "annotations", "anchor"))
+    return repr(x)
 
 
 def is_not(t):
