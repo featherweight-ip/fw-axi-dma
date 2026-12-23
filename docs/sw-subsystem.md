@@ -227,6 +227,25 @@ statuses at every "done", with its timing error reported. The promise is weaker 
 - **Every run prints which modules were chosen,** because a wrong choice is otherwise silent.
 - Our front end does not take a `config` or libraries yet; it builds from a plain list of files.
 
+### Replacing the channel itself
+
+`config` can also replace the interface `rv_if`, so a more abstract channel can go in when the blocks at its ends do not need the detail. Tried on a
+source, a middle block and a checking sink, all in P-form, 32-bit beats, Verilator 5.055:
+
+| channel | time per beat | gain |
+|---|---|---|
+| `rv_if` as it is, with clock and handshake | 128 ns | 1 |
+| abstract: a queue and an event, no clock | 97 ns | 1.3 |
+| the same, each item 16 beats | 7.4 ns | 17 |
+
+- **Removing the handshake buys little; larger items buy a lot.** Larger items change the item type, so the blocks at both ends must change too. `config` cannot do that
+  by replacing the channel alone.
+- **All or none, for now.** `cell rv_if use lib.rv_if` works in slang and Verilator. Replacing one channel is refused by both, because the blocks' ports are tied to
+  the original `rv_if`. Ports declared as plain `interface` solve that in slang, but Verilator stops with an internal error, and our front end accepts only `rv_if` ports.
+- **Both ends must use only what the abstract channel offers.** P-form ends need `get`/`put`. G-form ends need `has`/`room`/`load`/`pop` and a clock. An end wired to
+  the pins, as in the shells and `rv_slot`, needs the detailed channel or an adapter.
+- **Capacity must stay the same,** or a design that hangs may stop hanging in the abstract model.
+
 ## Where the code goes
 
 - **`zuspec-be-sw`:** a new path from `ProcBlock` to C beside the existing ones, on the `zuspec-rt-core` scheduler. It refuses what it does not
