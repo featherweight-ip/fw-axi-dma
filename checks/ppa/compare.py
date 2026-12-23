@@ -1,6 +1,6 @@
 """One table of hand-written and Zuspec-lowered engines: area, shortest period and cycles, all made here with one flow.
 
-  python checks/ppa/compare.py [design ...] [--dw 32|64] [--aw 32] [--side rd|wr] [--bench] [-v]
+  python checks/ppa/compare.py [design ...] [--dw 32|64] [--aw 32] [--side rd|wr] [--bench | --place] [-j 2] [-v]
       all of them, nothing kept: 4 min and lowering
 
 Designs: orig (verilog-axi), orig4, orig8 (the same with every FIFO cut
@@ -12,6 +12,8 @@ Area and period: run.measure, synthesis only, median and range of its `fast` rec
 engine alone, no stalls. --bench adds the whole DMA in bench/run.py (3 seeds with pauses; +awaitw and +rout=1 for hangs): cycles
 summed over the normal runs, and how many runs have the original's trace. Aligned transfers only.
 --side measures one engine only, in half the time: for a lowering option that touches only that one.
+--place prints area and period after placement instead (place.py: 5 recipes at 2 utilizations, about 1 min per engine), and compares every
+design with the first one run by run; a change counts only if all runs agree on its sign.
 A measurement is kept in rundir/ppa/compare/ and reused while its sources and this flow are the same."""
 import argparse
 import hashlib
@@ -24,6 +26,7 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 import lower
+import place
 import run
 
 HAND = Path(os.environ.get("FW_HAND", "/packets/featherweight-hdl/fw-hdl-gpform/explore/axi/logs/t1/A2gr_4_1/c02"))
@@ -84,7 +87,8 @@ def sources(ex, names, aw, dw, base, sides=("rd", "wr")):
 
 
 def key(what, *parts):
-    here = [Path(__file__).parent / f for f in ("run.py", *(("latency.sv", "latency_wr.sv") if what == "cycles" else ()))]
+    more = {"cycles": ("latency.sv", "latency_wr.sv"), "place": ("place.tcl",)}.get(what, ())
+    here = [Path(__file__).parent / f for f in ("run.py", *more)]
     return hashlib.sha256("\0".join([repr(parts[1:]), *(f"{f.name}\0{f.read_text()}" for f in [*here, *parts[0]])]).encode()).hexdigest()
 
 
@@ -105,6 +109,28 @@ def flops(job):
     return len(re.findall(r"^  sky130_fd_sc_hd__e?df\w+ ", (job[-1] / job[0] / "3.v").read_text(), re.M))
 
 
+def placed(ex, jobs, syn, sides, names, verbose):
+    """Print the engines after placement, and every design against the first."""
+    med = lambda res, i: statistics.median(r[i] for r in res.values())  # noqa: E731
+    for s in sides:
+        print(f"\n{s + ', placed':34}{'area um2':>22}{'period ns':>20}{'clock tree':>12}{'worst hold':>12}")
+        ref = None
+        for n in names:
+            before = syn[n, s].result()
+            res = kept("place", jobs[n, s],
+                       lambda j: {f"{r} {u}%": f.result() for (r, u), f in place.sweep(ex, j, before, 1.0).items()})  # noqa: B023
+            ar, per = ([r[i] for r in res.values()] for i in ("area", "period"))
+            print(f"{n:34}{med(res, 'area'):8.0f} ({min(ar):.0f}-{max(ar):.0f})"
+                  f"{med(res, 'period'):8.2f} ({min(per):.2f}-{max(per):.2f})"
+                  f"{med(res, 'latency'):12.2f}{min(r['hold'] for r in res.values()):12.2f}", flush=True)
+            for x, r in res.items() if verbose else ():
+                print(f"    {x:14}{r['area']:8.0f}{r['period']:7.2f}")
+            if ref:
+                print(f"    against {names[0]}: area {run.verdict(ref, res, 'area', 0)}; "
+                      f"period {run.verdict(ref, res, 'period', 2)}", flush=True)
+            ref = ref or res
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("design", nargs="*", default=ALL, metavar="design", help=", ".join(ALL))
@@ -112,19 +138,25 @@ def main():
     p.add_argument("--dw", type=int, default=32, choices=(32, 64))
     p.add_argument("--side", choices=("rd", "wr"))
     p.add_argument("--bench", action="store_true")
+    p.add_argument("--place", action="store_true")
+    p.add_argument("-j", dest="jobs", type=int, default=2, help="runs at once; 1 to measure rd and wr in two calls side by side")
     p.add_argument("-v", action="store_true", help="also every recipe, with its worst path")
     a = p.parse_args()
     if a.side and a.bench:
         p.error("--bench needs both engines")
+    if a.place and a.bench:
+        p.error("--place and --bench are separate tables")
     sides = (a.side,) if a.side else ("rd", "wr")
     defs, base = [f"AW={a.aw}", f"DW={a.dw}"], OUT / f"a{a.aw}d{a.dw}"
     base.mkdir(parents=True, exist_ok=True)
-    with ThreadPoolExecutor(2) as ex:
+    with ThreadPoolExecutor(a.jobs) as ex:
         src = sources(ex, a.design, a.aw, a.dw, base, sides)
         jobs = {k: (f"{k[1]}_{k[0].replace(':', '_')}", k[1], src[k], f"{k[1]}_eng_top", defs, base) for s in sides for n in a.design
                 for k in [(n, s)]}
-        lat = {k: ex.submit(kept, "cycles", j, run.cycles) for k, j in jobs.items()}
         syn = {k: ex.submit(kept, "measure", j, run.measure) for k, j in jobs.items()}
+        if a.place:
+            return placed(ex, jobs, syn, sides, a.design, a.v)
+        lat = {k: ex.submit(kept, "cycles", j, run.cycles) for k, j in jobs.items()}
         if a.bench:
             b = bench()
             runs = {n: ex.submit(b.one, "gform", f"dw{a.dw}", [1, 2, 3], strict=True, aw=a.aw,
