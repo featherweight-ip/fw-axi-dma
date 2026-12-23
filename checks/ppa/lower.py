@@ -12,6 +12,7 @@ flag (small with 16c: "nothing left" of a counter kept as a register).
 lead-<entry> is lead without that entry, such as lead-wr_eng.aw=0s or lead-17a.
 safe+<port>=<depth> is safe with another buffer at that port, such as safe+rd_addr.cmd=1p.
 A lowered engine is kept and reused while its sources, options and the lowering tools are the same.
+To try other versions of the tools, set IVPM_PACKAGES to a folder like packages/ with those versions in it.
 Output: rundir/ppa/lower/<variant>-dw<n>[u]-aw<n>/{rd,wr}/, with the modules in the order of files.f."""
 import argparse
 import functools
@@ -27,6 +28,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 OUT = ROOT / "rundir/ppa/lower"
 os.environ.setdefault("IVPM_PACKAGES", str(ROOT / "packages"))      # where the front end finds fw-hdl-spec
+for _p in ("zuspec-synth/src", "fw-hdl-fe-sv/python"):     # import the tools from there too, also when it is another folder
+    sys.path.insert(0, str(Path(os.environ["IVPM_PACKAGES"]).resolve() / _p))
 MODS = {"rd": ("rd_addr", "rd_cmd_chan", "rd_data", "rd_eng_top"), "wr": ("wr_eng", "wr_sts_chan", "wr_sts", "wr_eng_top")}
 LEAD_DEPTH = ("rd_addr.ar=2;rd_addr.desc=0h:len;rd_data.cmd=0;wr_eng.desc=0h:len;wr_sts.b=0;wr_sts.ent=0;wr_eng.axis=0;wr_eng.w=2;"
               "rd_data.r=0;rd_data.axis=2;rd_addr.cmd=0c;wr_sts.sts=0c;rd_data.axis=1p;wr_eng.w=1p;rd_addr.ar=0s;wr_eng.aw=0s")
@@ -97,6 +100,8 @@ def lower(variant, side, dw=32, aw=16, unal=False):
     if not (d / "key").exists() or (d / "key").read_text() != key:
         for x in (d, w):
             shutil.rmtree(x, ignore_errors=True)
+        # two engines lowered at once must not share a proof folder: one could silently lose an optimization
+        os.environ["ZS_COUNTREL_SBY"] = str(w / "countrel")
         emit_module_top(srcs, top, d, defines=defs, imports=[f"{top}_types_pkg"], work_dir=w, **kw)
         (d / "key").write_text(key)
     return [Path(x) for x in (d / "files.f").read_text().split()]
@@ -116,7 +121,7 @@ def attempt(job):
         return job, None, f"{name}  REFUSED {type(e).__name__}: {str(e)[:300]}  ({log})"
 
 
-def check(variants, cfgs, files, aw, seeds, strict):
+def check(variants, cfgs, files, aw, seeds, strict, workers=2):
     """Run each lowered DMA in the bench. A design passes when every run is clean and its trace equals the original's."""
     sys.path.insert(0, str(ROOT / "bench"))
     from run import one
@@ -131,7 +136,7 @@ def check(variants, cfgs, files, aw, seeds, strict):
             return one("orig" if v == "orig" else "gform", c, seeds, strict=strict, swap=swap, aw=aw)
         except SystemExit as e:
             return str(e)
-    with ThreadPoolExecutor(2) as ex:
+    with ThreadPoolExecutor(workers) as ex:
         res = dict(zip(jobs, ex.map(go, jobs)))
     bad = 0
     for v, c in jobs:
@@ -158,6 +163,7 @@ def main():
     p.add_argument("--cfg", nargs="+", default=["dw32"], choices=["dw32", "dw32u", "dw64", "dw64u"])
     p.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
     p.add_argument("--strict", action="store_true", help="with --check: also with each strict subordinate")
+    p.add_argument("-j", type=int, default=2, help="engines and bench runs at once; -j 1 to run two calls with other --cfg side by side")
     a = p.parse_args()
     for v in a.variants:
         try:
@@ -168,13 +174,13 @@ def main():
     dims = {c: (int(c[2:4]), a.aw, c.endswith("u")) for c in a.cfg} if a.check else {"": (a.dw, a.aw, a.unal)}
     keys = [(v, c, side) for c in dims for v in vs for side in MODS]
     files = {}
-    with ProcessPoolExecutor(2) as ex:
+    with ProcessPoolExecutor(a.j) as ex:
         for k, (_, fs, line) in zip(keys, ex.map(attempt, [(v, side, *dims[c]) for v, c, side in keys])):
             files[k] = fs
             print(line, flush=True)
     bad = sum(not f for f in files.values())
     if a.check:
-        bad += check(vs, a.cfg, files, a.aw, a.seeds, a.strict)
+        bad += check(vs, a.cfg, files, a.aw, a.seeds, a.strict, a.j)
     return bool(bad)
 
 
