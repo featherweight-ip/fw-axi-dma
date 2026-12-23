@@ -8,6 +8,9 @@ threads go first, so that channels fill and run empty. Compared: the items of ea
 the engine (in C those at output pins as they leave), and that both took all their input. `--mutants` plants bugs in
 the C side, one at a time; each must be caught in at least one of the configurations.
 
+The C is made twice: with the buffers of the RTL, and with room for `--room` items in the channels of the beats, where the
+generator makes runs of the beat loops (many beats without a wait). Both are compared.
+
 Everything about an engine is in `ENGINES`; the rest works from the elaborated top. Output: `rundir/csw/pform/`."""
 import argparse
 import hashlib
@@ -23,7 +26,7 @@ from pathlib import Path
 
 import pyslang
 import zuspec.rt.core as rt
-from zuspec.be.sw.proc import PformProgram, ProcError
+from zuspec.be.sw.proc import PformProgram, ProcError, beat_ports
 from zuspec.fe.sv.channel_mapper import ChannelMapper
 from zuspec.fe.sv.config import SVToZuspecConfig
 from zuspec.fe.sv.error import ErrorReporter
@@ -109,7 +112,7 @@ ENGINES = {
 }
 CONFIGS = [f"{e}-{dw}{u}" for e in ENGINES for dw in (32, 64) for u in ("", "u")]
 
-# Bugs planted on the C side: (engine or None for all, where, pattern, replacement). `where` is a source file, or "C" for
+# Bugs planted on the C side: (engine or None for all, where, pattern, replacement). `where` is a source file, "RUNS" for the C with runs, or "C" for
 # the generated text.
 MUTANTS = {
     # in the model: what a wrong translation of one expression or statement would do
@@ -136,11 +139,17 @@ MUTANTS = {
     "wr-sticky-error": ("wr", "wr_sts.sv", r"(?s)(sts\.put\(s\);\s*)bresp = 2'b00;", r"\g<1>"),
     "error-kind": ("wr", "wr_sts.sv", r"bresp\[1\] & bresp\[0\]", "bresp[1]"),
     # in the generated C: the channels, the waits, the widths
-    "ring-order": (None, "C", r"c->r = c->r \+ 1 == 3 \? 0 : c->r \+ 1;", "c->r = c->r == 0 ? 2 : c->r - 1;"),
+    "ring-order": (None, "C", r"c->r = c->r \+ k == 3 \? 0 : c->r \+ k;", "c->r = c->r == 0 ? 2 : c->r - 1;"),
     "full-ignored": (None, "C", r"n == 3\)", "n == 4)"),
     "w-full-ignored": ("wr", "C", r"io->w->n == 1\)", "io->w->n == 2)"),     # "full-ignored" is of the status entries
     "empty-ignored": (None, "C", r"n == 0\) \{", "n == 9) {"),
     "no-wake": (None, "C", r"c->getter = 0; zsp_timebase_schedule\(tb, t\);", ""),
+    "run-too-long": (None, "RUNS", r"_items\(c_(r|axis)\);", r"_items(c_\g<1>) + 1;"),
+    "run-ignores-room": (None, "RUNS", r"_places\(c_(axis|w)\);", r"_places(c_\g<1>) + 1;"),
+    "run-forgets-local": (None, "RUNS", r"\n *l->save = v_save;", ""),
+    "run-forgets-count": (None, "RUNS", r"\n *l->out_left = v_out_left;", ""),
+    "run-pops-one-less": (None, "RUNS", r"_popped\(tb, c_(r|axis), k_\w+\)", r"_popped(tb, c_\g<1>, k_\g<1> - (k_\g<1> > 1))"),
+    "run-ignores-its-end": (None, "RUNS", r"while \(--n && ", "while (--n && 1 | "),
     "counter-width": ("rd", "C", r"(l->left = [^;]*?)0xfffffull", r"\g<1>0x7ffffull"),
     "address-width": ("rd", "C", r"(l->addr = \(+uint64_t\)l->addr\) \+ [^;]*?)0xffffffffull", r"\g<1>0x7fffffffull"),
 }
@@ -237,8 +246,9 @@ class Design:
     """An engine of one configuration, read by the front end."""
     form = "pform"
 
-    def __init__(self, name, edit=None, **more):
-        """``edit``: a planted bug; ``more``: further defines."""
+    def __init__(self, name, edit=None, room=0, **more):
+        """``edit``: a planted bug; ``room``: how many items the channels of the beats hold at least; ``more``: further defines."""
+        self.room = room
         eng, dw, unal = config(name)
         c, sm = pyslang.ast.Compilation(), pyslang.SourceManager()
         head = "".join(f"`define {k} {v}\n" for k, v in {**defines(dw, unal), **more}.items())
@@ -271,7 +281,8 @@ class Design:
 
     def generate(self, types, comps):
         self.prog = PformProgram(types)
-        self.ctype = {ch.name: self.prog.channel(ch.item_type, ch.capacity) for ch in self.channels}
+        beats = {self.ports[inst][p] for inst, comp in comps.items() for p in beat_ports(comp)}
+        self.ctype = {ch.name: self.prog.channel(ch.item_type, max(ch.capacity, self.room if ch.name in beats else 0)) for ch in self.channels}
         for inst, comp in comps.items():
             self.prog.process(f"eng_{inst}", comp, {p: self.ctype[n] for p, n in self.ports[inst].items()})
 
@@ -324,7 +335,7 @@ def build_runtime(d):
 def run_c(d, design, runtime, seed, stall, edit=None):
     """Builds and runs the C in folder ``d``, which has the input files. Returns its complaints."""
     text = design.c_text()
-    if edit and edit[0] == "C":
+    if edit and edit[0] in ("C", "RUNS"):
         text = once(edit[1], edit[2], text, "C")
     (d / "m.c").write_text(text)
     r = subprocess.run([*GCC, "m.c", *runtime, "-o", "m", "-lm"],
@@ -439,7 +450,7 @@ def compare(design, rtl, d):
     return bad, count
 
 
-def check(name, runtime, seed, stall, mutants):
+def check(name, runtime, seed, stall, mutants, room):
     t0 = time.time()
     design = Design(name)
     eng, dw, unal = config(name)
@@ -459,17 +470,20 @@ def check(name, runtime, seed, stall, mutants):
     rtl = {c.name: items(base / f"{c.name}.rtl") for c in design.channels}
     bad = [f"RTL: {x}" for x in bad] + [f"C: {x}" for x in run_c(base, design, runtime, seed, stall)]
     diff, count = compare(design, rtl, base)
+    x, runs = fresh("runs"), Design(name, room=room)
+    diff += [f"runs: {y}" for y in run_c(x, runs, runtime, seed, stall) + compare(runs, rtl, x)[0]]
+    loops = [str(y).split("/")[-1] for y in runs.prog.loops]
     caught = {}
     for m in mutants:
         engine, *edit = MUTANTS[m]
         if engine in (None, name.split("-")[0]):
             x = fresh(m)
-            md = Design(name, edit)
+            md = Design(name, edit, room=room if edit[0] == "RUNS" else 0)
             why = run_c(x, md, runtime, seed, stall, edit)
             caught[m] = (why + compare(md, rtl, x)[0] or [None])[0]
             if caught[m]:
                 shutil.rmtree(x)        # 10 to 30 MB each; one that is not caught stays, to look at
-    return bad + diff, count, caught, time.time() - t0
+    return bad + diff, count, caught, time.time() - t0, loops
 
 
 def arguments(doc):
@@ -490,11 +504,13 @@ def parse(ap):
 
 
 def main():
-    a = parse(arguments(__doc__))
+    ap = arguments(__doc__)
+    ap.add_argument("--room", type=int, default=64, help="items in the channels of the beats, for the C with runs")
+    a = parse(ap)
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="rt-", dir=OUT) as d, ThreadPoolExecutor(a.j) as ex:
         runtime = build_runtime(d)
-        done = [(c, ex.submit(check, c, runtime, a.seed, a.stall, MUTANTS if a.mutants else ())) for c in a.configs]
+        done = [(c, ex.submit(check, c, runtime, a.seed, a.stall, MUTANTS if a.mutants else (), a.room)) for c in a.configs]
     return report(done)
 
 
@@ -503,12 +519,14 @@ def report(done):
     failed, caught = False, {}
     for c, f in done:
         try:
-            bad, count, got, secs = f.result()
+            bad, count, got, secs, *loops = f.result()
         except ProcError as e:
-            bad, count, got, secs = [str(e)], {}, {}, 0
+            bad, count, got, secs, loops = [str(e)], {}, {}, 0, []
         failed |= bool(bad)
         print(f"{c}: {'DIFFERENT' if bad else 'same'}: {', '.join(f'{n} {k}' for n, k in count.items())} ({secs:.0f} s)")
         for x in bad:
+            print(f"    {x}")
+        for x in loops[0] if loops else ():
             print(f"    {x}")
         for m, why in got.items():
             caught.setdefault(m, []).append((c, why))

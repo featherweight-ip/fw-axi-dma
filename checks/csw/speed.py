@@ -32,7 +32,7 @@ from gform import GDesign
 from pform import CONFIGS, ROOT, Design, config, defines, items, sources
 
 OUT = ROOT / "rundir/csw/speed"
-PROGRAMS = ("orig", "rtl-p", "rtl-g", "c-p", "c-g")
+PROGRAMS = ("orig", "rtl-p", "rtl-g", "c-p", "c-g", "c-pr")     # c-pr: c-p in runs, with room for --room items in the channels of the beats
 INPUTS = {"long": {}, "short": dict(n=2000, big=False)}
 NO_ZERO = {"wr": dict(zero=0)}      # the original write engine runs away on a transfer of length 0
 
@@ -244,6 +244,22 @@ P_DRAIN = """static zsp_frame_t *drain_{k}(zsp_timebase_t *tb, zsp_thread_t *th,
         v_{k}[i_{k}++] = ch_{k}.q[ch_{k}.r]; {c}_pop(tb, &ch_{k}); }}
     ch_{k}.getter = th; th->flags |= ZSP_THREAD_FLAGS_BLOCKED; return th->leaf; }}
 """
+# The same in runs, as a memory would do it that moves a burst at a time.
+PR_FEED = """static zsp_frame_t *feed_{k}(zsp_timebase_t *tb, zsp_thread_t *th, int idx, va_list *a) {{ (void)a;
+    if (!idx) return start(th, feed_{k});
+    for (uint32_t s; (s = {c}_places(&ch_{k})); ) {{
+        if (i_{k} == n_{k}) return zsp_timebase_return(th, 0);
+        if (s > n_{k} - i_{k}) s = n_{k} - i_{k};
+        memcpy(&ch_{k}.q[ch_{k}.w], &v_{k}[i_{k}], s * sizeof(T_{k})); i_{k} += s; {c}_pushed(tb, &ch_{k}, s); }}
+    ch_{k}.putter = th; th->flags |= ZSP_THREAD_FLAGS_BLOCKED; return th->leaf; }}
+"""
+PR_DRAIN = """static zsp_frame_t *drain_{k}(zsp_timebase_t *tb, zsp_thread_t *th, int idx, va_list *a) {{ (void)a;
+    if (!idx) return start(th, drain_{k});
+    for (uint32_t s; (s = {c}_items(&ch_{k})); ) {{
+        if (learning && i_{k} + s > max_{k}) die("too many items");
+        memcpy(&v_{k}[i_{k}], &ch_{k}.q[ch_{k}.r], s * sizeof(T_{k})); i_{k} += s; {c}_popped(tb, &ch_{k}, s); }}
+    ch_{k}.getter = th; th->flags |= ZSP_THREAD_FLAGS_BLOCKED; return th->leaf; }}
+"""
 P_LOOP = """
 static void begin(void) {{ zsp_alloc_malloc_init(&al); zsp_timebase_init(&tb, &al, ZSP_TIME_NS);
 {threads} }}
@@ -281,7 +297,8 @@ def c_main(kind, design):
                 "static zsp_frame_t *start(zsp_thread_t *th, zsp_task_func f) { zsp_frame_t *r = zsp_timebase_alloc_frame(th, 8, f); r->idx = 1; return r; }\n"
                 + "".join(f"static {design.ctype[n].c_name} ch_{k};\n" for n, k in num.items()))
         for k, ch, c in ends:
-            body += (P_FEED if ch.producer.is_pins else P_DRAIN).format(k=k, c=c.c_name, cap=getattr(ch, "capacity"))
+            feed, drain = (PR_FEED, PR_DRAIN) if kind == "c-pr" else (P_FEED, P_DRAIN)
+            body += (feed if ch.producer.is_pins else drain).format(k=k, c=c.c_name, cap=c.capacity)
             (first if ch.producer.is_pins else threads).append(
                 f"    zsp_timebase_thread_create(&tb, {'feed' if ch.producer.is_pins else 'drain'}_{k}, 0);")
         for inst, ports in design.ports.items():
@@ -329,13 +346,14 @@ def main():
     ap.add_argument("configs", nargs="*", default=["rd-32", "rd-64", "wr-32", "wr-64"])
     ap.add_argument("--only", nargs="+", choices=PROGRAMS, default=PROGRAMS)
     ap.add_argument("--buf", type=int, default=1, help="items in each buffer (RV_BUF); the G-form needs 2 for a beat in every clock")
+    ap.add_argument("--room", type=int, default=64, help="items in the channels of the beats, for c-pr")
     ap.add_argument("--copies", type=int, default=6)
     ap.add_argument("--ms", type=int, default=60, help="how long each copy repeats the input")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     if set(a.configs) - set(CONFIGS):
         ap.error(f"configurations: {' '.join(CONFIGS)}")
-    designs = {c: {"c-p": Design(c, RV_BUF=a.buf), "c-g": GDesign(c, RV_BUF=a.buf)} for c in a.configs}
+    designs = {c: {"c-p": Design(c, RV_BUF=a.buf), "c-g": GDesign(c, RV_BUF=a.buf), "c-pr": Design(c, room=a.room, RV_BUF=a.buf)} for c in a.configs}
     with ThreadPoolExecutor(2) as ex:
         jobs = [(c, k) for c in a.configs for k in a.only]
         exes = dict(zip(jobs, ex.map(lambda j: build((*j, designs[j[0]], a.buf)), jobs)))

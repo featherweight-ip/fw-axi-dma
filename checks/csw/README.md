@@ -5,7 +5,7 @@ Verilator, gives both the same input, and compares every item of every channel, 
 
 ```
 python checks/csw/pform.py                        # both engines (rd, wr): 32 and 64 bits, `u` = unaligned; about 25 s when it must build
-python checks/csw/pform.py --mutants              # also 29 planted bugs, each must be caught; 40 s
+python checks/csw/pform.py --mutants              # also 35 planted bugs, each must be caught; 55 s
 python checks/csw/pform.py rd-64u --seed 2 --stall 70
 ```
 
@@ -20,5 +20,8 @@ python checks/csw/pform.py rd-64u --seed 2 --stall 70
 - Simulation only: this is a test, not a proof.
 - Another engine is one entry in `ENGINES`: its files, its top, its input.
 
+The P-form C is compared twice: with the buffers of the RTL, and in runs, with room for `--room` items (64) in the channels of the beats.
+The check prints which loops became runs.
+
 `speed.py` measures how fast both forms run, as C and in Verilator at full optimization, beside verilog-axi's engine, on the same
-input and with the cost of the bench on its own. `--buf 2` gives the G-form a beat in every clock.
+input and with the cost of the bench on its own. `--buf 2` gives the G-form a beat in every clock. `c-pr` is the P-form C in runs.
