@@ -9,6 +9,26 @@ that is much faster than RTL simulation, and how large must the design be for th
 can be about 6 times faster than Verilator when it works beat by beat, and about 50 times when it works burst by burst. The C runtime
 is ready for this. The C code generator is not, and that is most of the work.
 
+## The frame: one design assembly, parts at any level
+
+The design is one **assembly**: SystemVerilog modules connected by channels, with a `config` that picks the version of each part. It always runs in
+simulation. Parts can be:
+
+| part | synthesizes | becomes C | connects by |
+|---|---|---|---|
+| behavioral (accelerators, not-yet-designed blocks) | no | yes, planned | channels, and the shared `mem` object |
+| P-form | yes | yes, in progress | channels |
+| G-form | yes | yes, in progress | channels |
+| hand-coded RTL | yes | no | pins, so it needs an adapter to channels |
+
+What follows from this:
+
+- **Simulation defines the meaning.** A C model is a faster way to run an assembly, never the only way. So every part, `mem` included, must be
+  SystemVerilog that runs in Verilator, and the C is checked against that.
+- **Not every configuration can do everything.** One with a behavioral part does not synthesize; one with hand-coded RTL does not become C by this path. The tools
+  must refuse such a configuration and name the part.
+- **Versions of a part agree on ports, item types, channel capacity and results,** not on cycles. Each version is checked against the more detailed one.
+
 ## What we have
 
 | part | state |
