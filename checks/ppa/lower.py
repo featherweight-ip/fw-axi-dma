@@ -7,6 +7,7 @@
 Variants: gform, pform (as written), lead (the G-form with the best option set found in fw-hdl-gpform),
 safe (lead without the one entry that can hang the write engine).
 lead-<entry> is lead without that entry, such as lead-wr_eng.aw=0s or lead-17a.
+safe+<port>=<depth> is safe with another buffer at that port, such as safe+rd_addr.cmd=1p.
 A lowered engine is kept and reused while its sources, options and the lowering tools are the same.
 Output: rundir/ppa/lower/<variant>-dw<n>[u]-aw<n>/{rd,wr}/, with the modules in the order of files.f."""
 import argparse
@@ -44,8 +45,13 @@ def options(side, opts):
 
 def variant_of(name):
     """(form, options) of a variant's name."""
+    name, _, add = name.partition("+")
     base, _, drop = name.partition("-")
     form, opts = VARIANTS[base]
+    if add:     # the last entry of a port counts
+        if add.split(".")[0] not in sum(MODS.values(), ()) or "=" not in add:
+            raise ValueError(f"{add} is not <module>.<port>=<depth>")
+        opts = {**opts, "run_port_depth": ";".join(x for x in (opts.get("run_port_depth"), add) if x)}
     if not drop:
         return form, opts
     seps = {k: ";" if k == "run_port_depth" else "," for k in opts}
