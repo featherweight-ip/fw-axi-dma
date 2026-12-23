@@ -14,7 +14,10 @@ all of it. Then the same input starts again, with resets in the middle. `--mutan
 each must be caught in at least one of the configurations,
 which are tried in turn.
 
-The engines, their input and the front end are those of `pform.py`. Output: `rundir/csw/gform/`."""
+An engine with memories inside names them in its entry (`memories`): both sides are filled from the same file, which is part
+of the input. What leaves at the pins in the first pass is written to `<channel>.out`, for checks of the contents.
+
+The engines, their input and the front end are those of `pform.py`. `system.py` uses this for more than one engine. Output: `rundir/csw/gform/`."""
 import hashlib
 import random
 import re
@@ -81,13 +84,18 @@ int model_clock(int rst, const unsigned char *valid, const u128 *data, const uns
 MODEL = """
 static eng_t t;
 static int more = 1;
+/* words of up to 64 bits, in hex, one for each element */
+#define FILL(a, name) do {{ FILE *f = fopen(name, "r"); unsigned long long v; \\
+    for (size_t i = 0; i < sizeof(a) / sizeof((a)[0]); i++) {{ \\
+        if (!f || fscanf(f, "%llx", &v) != 1) {{ puts("too few words in " name); exit(1); }} (a)[i] = v; }} \\
+    fclose(f); }} while (0)
 void model_look(look_t *l) {{
 {look}
 }}
 /* One edge. Returns whether there was anything to do. */
 int model_clock(int rst, const unsigned char *valid, const u128 *data, const unsigned char *ready) {{
     static int begun;
-    if (!begun) {{ eng_init(&t); begun = 1; }}
+    if (!begun) {{ eng_init(&t); begun = 1;{fill} }}
     if (rst) {{ eng_reset(&t); return more = 1; }}
 {pins}
     if (!more) return 0;
@@ -121,12 +129,15 @@ static int bad(long n, int k, const char *what, u128 r, u128 c) {{
 int main(int argc, char **argv) {{
     if (argc != 3) return 2;
     x_ = 2463534242u ^ (uint32_t)atoi(argv[1]) * 7919u; uint32_t stall = (uint32_t)atoi(argv[2]);
-    static Vtb d; FILE *f[N] = {{}}; bool end[N] = {{}};
+    static Vtb d; FILE *f[N] = {{}}, *left[N] = {{}}; bool end[N] = {{}};
     unsigned char valid[N] = {{}}, ready[N] = {{}}; u128 data[N] = {{}}; uint32_t rate[N] = {{}};
     long items[N] = {{}}, full[N] = {{}}, idle = 0, slept = 0, n, first = 0; int rst_left = 5, resets = 0;
     for (int k = 0; k < N; k++) if (in[k]) {{
         char s[100]; snprintf(s, sizeof(s), "%s.in", names[k]);
         if (!(f[k] = fopen(s, "r"))) {{ perror(s); return 2; }} }}
+    for (int k = 0; k < N; k++) if (out[k]) {{
+        char s[100]; snprintf(s, sizeof(s), "%s.out", names[k]);
+        if (!(left[k] = fopen(s, "w"))) {{ perror(s); return 2; }} }}
     d.clk = 0; d.eval();
     for (n = 0; ; n++) {{
         if (n > 5000000) {{ puts("runaway"); return 1; }}
@@ -155,6 +166,7 @@ int main(int argc, char **argv) {{
                 if (r[k].ready != c[k].ready) return bad(n, k, "ready", r[k].ready, c[k].ready);
                 if (r[k].valid && r[k].data != c[k].data) return bad(n, k, "data", r[k].data, c[k].data); }}
             bool x = !rst && (in[k] ? valid[k] && r[k].room : out[k] ? ready[k] && r[k].has : r[k].valid && r[k].ready);
+            if (out[k] && x && !first) fprintf(left[k], "%llx%016llx\\n", (unsigned long long)(r[k].item >> 64), (unsigned long long)r[k].item);
             items[k] += x; full[k] += !r[k].room; moved |= x; }}
         slept += !model_clock(rst, valid, data, ready);
         for (int k = 0; k < N; k++) if (in[k] && !rst && valid[k] && r[k].room) valid[k] = 0;
@@ -177,6 +189,10 @@ int main(int argc, char **argv) {{
 
 class GDesign(Design):
     form = "gform"
+
+    def __init__(self, name, *args, **more):
+        self.memories = config(name)[0].get("memories", ())     # "<instance>.<array>"
+        super().__init__(name, *args, **more)
 
     def generate(self, types, comps):
         self.prog = GformProgram(types)
@@ -201,11 +217,12 @@ class GDesign(Design):
                             f"    if (l[{k}].valid) l[{k}].data = {value(f'{x}.q[{x}.mv % {size}]')};")
         return ('#include <stdio.h>\n#include <stdlib.h>\n#include "look.h"\n#define ZSP_GFORM_CHECK(c, t) '
                 "do { if (!(c)) { puts(t); exit(1); } } while (0)\n" + self.prog.text()
-                + MODEL.format(look="\n".join(look), pins="\n".join(pins)))
+                + MODEL.format(look="\n".join(look), pins="\n".join(pins),
+                               fill="".join(f' FILL(t.m_{m}, "{m}.in");' for m in self.memories)))
 
 
-def build_rtl(name, design, buf):
-    """The folder with the Verilated engine and the object file of the program around it."""
+def build_rtl(name, design, buf, edit=None):
+    """The folder with the Verilated engine and the object file of the program around it. ``edit``: a bug planted in a source."""
     eng, dw, unal = config(name)
     chans, n = design.channels, len(design.channels)
     decl, body, conn, drive, show = [], [], "", [], []
@@ -226,17 +243,22 @@ def build_rtl(name, design, buf):
             drive.append(f"        put(d.d_{k}, data[{k}]);")
         show.append(f"        r[{k}] = {{int(d.room >> {k} & 1), int(d.has >> {k} & 1), int(d.valid >> {k} & 1), int(d.ready >> {k} & 1), get(d.item_{k}), get(d.data_{k})}};")
     tb = (f"module tb(input bit clk, rst, input bit [{n - 1}:0] p_valid, p_ready, output bit [{n - 1}:0] room, has, valid, ready,\n  "
-          + ",\n  ".join(decl) + f");\n  {eng['top']} dut (.clk(clk), .rst(rst){conn});\n" + "\n".join(body) + "\nendmodule\n")
+          + ",\n  ".join(decl) + f");\n  {eng['top']} dut (.clk(clk), .rst(rst){conn});\n" + "\n".join(body)
+          + "".join(f'\n  initial $readmemh("{m}.in", dut.{m});' for m in design.memories) + "\nendmodule\n")
     main = MAIN.format(n=n, names=", ".join(f'"{c.name}"' for c in chans), ins=", ".join(str(int(c.producer.is_pins)) for c in chans),
                        outs=", ".join(str(int(c.consumer.is_pins)) for c in chans), drive="\n".join(drive), show="\n".join(show))
     files = sources(eng, "gform")
+    text = {f: once(edit[1], edit[2], f.read_text(), f.name) if edit and edit[0] == f.name else f.read_text() for f in files}
     ver = subprocess.run(["verilator", "--version"], capture_output=True, text=True, check=True).stdout
-    key = hashlib.sha256("\0".join([ver, tb, LOOK, main, *(f.read_text() for f in files)]).encode()).hexdigest()[:12]
+    key = hashlib.sha256("\0".join([ver, tb, LOOK, main, *text.values()]).encode()).hexdigest()[:12]
     d = OUT / f"verilator-{name}-b{buf}-{key}"
     if not (d / "ok").exists():
         d.mkdir(parents=True, exist_ok=True)
         for f, t in (("tb.sv", tb), ("main.cpp", main), ("look.h", LOOK)):
             (d / f).write_text(t)
+        if edit:
+            (d / edit[0]).write_text(next(text[f] for f in files if f.name == edit[0]))
+            files = [d / f.name if f.name == edit[0] else f for f in files]
         r = subprocess.run(["verilator", "--cc", "--exe", "--build", "--assert", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style", "-Wno-MULTIDRIVEN",
                             "-CFLAGS", f"-O1 -I{d}", "-j", "1", "--Mdir", str(d / "obj"), "-o", "../rtl.o", "-LDFLAGS", "-r -nostdlib",
                             *(f"-D{k}={v}" for k, v in {**defines(dw, unal), "RV_BUF": buf}.items()), "-DRV_IF_POISON", *map(str, files),

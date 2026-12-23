@@ -25,3 +25,13 @@ The check prints which loops became runs.
 
 `speed.py` measures how fast both forms run, as C and in Verilator at full optimization, beside verilog-axi's engine, on the same
 input and with the cost of the bench on its own. `--buf 2` gives the G-form a beat in every clock. `c-pr` is the P-form C in runs.
+
+`system.py` does the same per clock for two read engines that share one memory (`model/system/rd_sys2.sv`), with the clock comparison of
+`gform.py`. C and RTL come from one source, so it also computes what each channel must deliver from the descriptors and the memory
+alone, and compares that with the beats and statuses. `--mutants` plants each of 7 bugs twice: in the C, seen by the clocks, and in
+both sides, seen by the contents or by items that are left. It does not check whether the arbiter is fair.
+
+```
+python checks/csw/system.py                       # 32 and 64 bits, aligned and `u`, two seeds; 15 s
+python checks/csw/system.py sys-32 sys-32u --seed 1 --mutants -j 1     # 25 s
+```
