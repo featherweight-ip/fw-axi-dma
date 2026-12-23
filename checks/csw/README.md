@@ -24,7 +24,8 @@ The P-form C is compared twice: with the buffers of the RTL, and in runs, with r
 The check prints which loops became runs.
 
 `speed.py` measures how fast both forms run, as C and in Verilator at full optimization, beside verilog-axi's engine, on the same
-input and with the cost of the bench on its own. `--buf 2` gives the G-form a beat in every clock. `c-pr` is the P-form C in runs.
+input and with the cost of the bench on its own. `--buf 2` gives the G-form a beat in every clock. `c-pr` is the P-form C in runs on rt-core, `c-gpr` the P-form
+in runs without it, the way it stands beside arbiters. It also takes the copy systems (`copy2-32`), where statuses and, in C, memories are checked.
 
 `system.py` does the same per clock for two read engines that share one memory (`model/system/rd_sys2.sv`), with the clock comparison of
 `gform.py`. C and RTL come from one source, so it also computes what each channel must deliver from the descriptors and the memory
@@ -59,4 +60,5 @@ python checks/csw/split.py --mutants --synth     # `rd_split`, `wr_split`: one c
 python checks/csw/system.py sys-32 sys-32u --seed 1 --mutants -j 1     # 25 s
 python checks/csw/system.py --seed 1 --runs --mutants   # the C that does many clocks in one call; about 30 s
 python checks/csw/speed.py sys-32 --only rtl-g c-g c-gr --buf 2 --parts   # speed, and which module takes the time; 10 s
+python checks/csw/speed.py copy2-32 --only rtl-g c-g c-gr c-gpr --buf 2   # speed of the whole copy subsystem; 20 s
 ```

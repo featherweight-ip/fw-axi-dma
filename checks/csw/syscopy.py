@@ -68,11 +68,19 @@ def stimulus(channels, mems=1):
                 size = 0
             yield pack(*zip((src, dst, size, rng.getrandbits(8)), JOB))
 
-    def f(rng, dw, unal, n=max(200 // channels, 60) if mems == 1 else max(400 // channels, 100), big=mems == 1 or channels == 1):
+    def within(rng, n, sizes, ch):
+        for _ in range(n):
+            size, m, k = min(rng.randint(*sizes), part), rng.randrange(mems), rng.randrange(mems)
+            src = m * MEM + (not m & 1) * HALF + rng.randint(0, HALF - size)
+            dst = k * MEM + (k & 1) * HALF + ch * part + rng.randint(0, part - size)
+            yield pack(*zip((src, dst, size, rng.getrandbits(8)), JOB))
+
+    def f(rng, dw, unal, n=max(200 // channels, 60) if mems == 1 else max(400 // channels, 100), big=mems == 1 or channels == 1, sizes=None):
         """The jobs of each channel, and what the memory holds. Several channels at several memories: no 590 KB job, in which channel 0
-        would run alone most of the time, but more jobs, so that all pairs of memories are in use at the same time."""
+        would run alone most of the time, but more jobs, so that all pairs of memories are in use at the same time.
+        With ``sizes`` all jobs have between so many bytes and are inside the memories (for `speed.py`)."""
         return {**{m: [rng.getrandbits(dw) for _ in range(MEM * 8 // dw)] for m in memories(mems)},
-                **{f"job{ch}": list(jobs(rng, dw, unal, n, big and not ch, ch)) for ch in range(channels)}}
+                **{f"job{ch}": list(within(rng, n, sizes, ch)) if sizes else list(jobs(rng, dw, unal, n, big and not ch, ch)) for ch in range(channels)}}
     return f
 
 
@@ -110,6 +118,11 @@ def contents(channels, mems=1):
             bad.append(f"memory: {len(wrong)} bytes of {len(mem)} differ ({len(end)} there)" + (f", the first at {wrong[0]:x} is {end[wrong[0]]:x}, not {mem[wrong[0]]:x}" if wrong else ""))
         return bad
     return f
+
+
+def count(channels):
+    """The beats of all copies."""
+    return lambda stim, dw: sum(-(-split(v, JOB)[2] // (dw // 8)) for ch in range(channels) for v in stim[f"job{ch}"])
 
 
 # As in `system.py`.
@@ -164,7 +177,8 @@ SPLIT_MUTANTS = {
 # `pform/` is the form that was asked for. The two pass-through blocks are always the G-form ones: the others are slots on pins,
 # made for a channel without a buffer on that side (as in `rd_eng_top`), and here every channel has both buffers.
 ENGINES.update({"copy" + (f"{n}m{m}" if m > 1 else str(n) if n > 1 else ""): dict(
-    top="copy_sys", defines={f"CH{n}": 1, f"MEM{m}": 1}, stimulus=stimulus(n, m), contents=contents(n, m), memories=memories(m), channels=n,
+    top="copy_sys", defines={f"CH{n}": 1, f"MEM{m}": 1}, stimulus=stimulus(n, m), contents=contents(n, m), memories=memories(m), channels=n, count=count(n),
+    speed={"long": dict(n=128 // n, sizes=(HALF // n // 2, HALF // n)), "short": dict(n=4000 // n, sizes=(1, 700))},      # for `speed.py`
     mutants={**(SHARED_MUTANTS if n > 1 else {}), **(SPLIT_MUTANTS if m > 1 else {})} or MUTANTS,
     pform_mutants=SPLIT_MUTANTS if m > 1 else SHARED_MUTANTS if n > 1 else PFORM_MUTANTS,       # those of the control are caught with one channel
     beats=[*(f"{c}{k}{e}" for k in range(n) for c, e in (("ch", ".data"), ("r[", "]"), ("w[", "]"), ("req_w[", "]"))), *(f"{x}_{c}" for x in names(m) for c in "rw")],

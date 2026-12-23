@@ -4,7 +4,8 @@
 
 Programs: `orig` (verilog-axi's engine with our pins), `rtl-p` and `rtl-g` (our two forms), all three Verilated with -O3, no
 trace, no assertions (our sources need `--timing`: the tasks of `rv_if` wait for the clock); `c-p` and `c-g`, the generated C with -O3;
-`c-pr` and `c-gr`, the same two in runs, whose pins copy whole spans. All of them read their input from arrays and
+`c-pr` and `c-gr`, the same two in runs, whose pins copy whole spans;
+`c-gpr`, the P-form in runs in the program of `c-gr`, without rt-core. All of them read their input from arrays and
 write their output to arrays, both filled or read outside the timed part, and are driven by the simplest loop there is.
 What that costs alone is measured too, in the same program: `bench`, for Verilator the same loop around an empty model with
 the same pins, for C one copy of all items in and out.
@@ -18,9 +19,13 @@ brackets. The output items of the last pass must be the same in all programs, an
 One exception: from the original write engine only the number of items must agree. It ignores a partial `tkeep` in the middle
 of a frame and reports another length for some short frames; how many items differ is shown.
 
-Two engines on one memory (`sys-32` and so on, see `system.py`): only `rtl-g`, `c-g` and `c-gr`. The memory is inside, so a beat is one
-that leaves at AXIS of either engine. In `long` each engine has a transfer of 590 KB. `--parts` shows for `c-gr` how the time is divided
+Two engines on one memory (`sys-32` and so on, see `system.py`): only `rtl-g`, `c-g`, `c-gr` and `c-gpr`. The memory is inside, so a beat is one
+that leaves at AXIS of either engine. In `long` each engine has a transfer of 590 KB. `--parts` shows for `c-gr` and `c-gpr` how the time is divided
 among the modules, by the clock counter of the processor read around each call (x86; this adds some ns per call).
+
+Copy systems (`copy-32` to `copy8m4-64u`, see `syscopy.py`): the same programs as for two engines. A beat is one of a copy: read, moved
+and written. All jobs are inside the memories; in `long` they have between a half and all of the part of the memory that a channel writes
+(16 KB with two channels), in `short` up to 700 bytes. The statuses and, in C, the memories are checked against the jobs.
 
 Output: `rundir/csw/speed/`. Verilated programs are kept until their sources change."""
 import argparse
@@ -37,10 +42,10 @@ import zuspec.rt.core as rt
 from zuspec.be.sw.proc.types import c_ident
 from gform import GDesign
 from gruns import RunDesign
-from pform import CONFIGS, FILL, ROOT, Design, config, defines, items, sources
+from pform import CONFIGS, DUMP, FILL, ROOT, Design, config, defines, items, sources
 
 OUT = ROOT / "rundir/csw/speed"
-PROGRAMS = ("orig", "rtl-p", "rtl-g", "c-p", "c-g", "c-pr", "c-gr")   # c-pr, c-gr: c-p and c-g in runs, with room for --room items in the channels of the beats
+PROGRAMS = ("orig", "rtl-p", "rtl-g", "c-p", "c-g", "c-pr", "c-gr", "c-gpr")   # c-pr, c-gr: c-p and c-g in runs, with room for --room items in the channels of the beats
 INPUTS = {"long": {}, "short": dict(n=2000, big=False)}
 NO_ZERO = {"wr": dict(zero=0)}      # the original write engine runs away on a transfer of length 0
 
@@ -93,7 +98,7 @@ int main(int argc, char **argv) {{
 """
 
 
-def main_text(design):
+def main_text(design, memories=()):
     """`main` and the declarations before it. The items of the output channels are counted in `learn`."""
     chans, load, learned, same, dump = design.channels, [], [], [], []
     extra = 1 << 20 if getattr(design, "memories", ()) else 1000        # what a memory inside gives is no input item
@@ -107,6 +112,7 @@ def main_text(design):
             dump.append(f'    {{ FILE *f = out_file("{c.name}", argv[1]); for (long i = 0; i < n_{k}; i++) put_hex(f, to_{k}(&v_{k}[i])); fclose(f); }}')
         if c.producer.is_pins or c.consumer.is_pins:
             same.append(f'        if (i_{k} != n_{k}) die("another number of items: {c.name}");')
+    dump += [f'    {{ char s[200]; snprintf(s, sizeof(s), "{m}.%s", argv[1]); DUMP(t.m_{m}, s); }}' for m in memories]
     # room for outputs: never more than a few items per input item (checked in the learning pass)
     for k, c in enumerate(chans):
         if c.consumer.is_pins:
@@ -138,7 +144,7 @@ template <bool LEARN, class D> static long loop(D &d, long left) {{
 {move}
         d.clk = 1; d.eval(); n++;
 {next}
-        if (LEARN) {{ idle = moved ? 0 : idle + 1; if (idle == 2000) break; }}
+        if (LEARN) {{ idle = moved ? 0 : idle + 1; if (idle == 40000) break; }}
         else {{ left -= moved; if (!left) break; if (n > 100000000) die("the model hangs"); }}
     }}
     return n; }}
@@ -235,7 +241,7 @@ static inline __attribute__((always_inline)) long loop(const int LEARN, long lef
 {pins}
         if (more) more = eng_edge(&t);
         n++;
-        if (LEARN) {{ idle = moved ? 0 : idle + 1; if (idle == 2000) break; }}
+        if (LEARN) {{ idle = moved ? 0 : idle + 1; if (idle == 40000) break; }}
         else {{ left -= moved; if (!left) break; if (n > 100000000) die("the model hangs"); }}
     }}
     return n; }}
@@ -332,7 +338,7 @@ def c_main(kind, design):
                         f'        if ({f}_has({x})) {{ if (LEARN && i_{k} >= max_{k}) die("too many items"); v_{k}[i_{k}++] = *{f}_item({x}); '
                         f"{f}_pop({x}); more = 1; moved++; }}")
         body = G_LOOP.format(fill=fill, first="\n".join(first), pins="\n".join(pins))
-    elif kind == "c-gr":
+    elif kind in ("c-gr", "c-gpr"):
         feeds, drains = ([text.format(k=k, c=c.c_name, x=f"&t.c_{c_ident(ch.name)}") for k, ch, c in ends if ch.producer.is_pins == way]
                          for text, way in ((GR_FEED, True), (GR_DRAIN, False)))
         body = GR_LOOP.format(fill=fill, first="\n".join(first), pins="\n".join(feeds), drains="\n".join(drains))
@@ -350,7 +356,7 @@ def c_main(kind, design):
             threads.append(f"    static eng_{inst}_ports_t p_{inst}; " + " ".join(f"p_{inst}.{p} = &ch_{num[n]};" for p, n in ports.items())
                            + f" zsp_timebase_thread_create(&tb, eng_{inst}, 0, &p_{inst});")
         body += P_LOOP.format(threads="\n".join(threads), first="\n".join(first))
-    return design.prog.text() + COMMON + FILL + chan + body + C_BENCH.format(bare="\n".join(bare)) + main_text(design)
+    return design.prog.text() + COMMON + FILL + DUMP + chan + body + C_BENCH.format(bare="\n".join(bare)) + main_text(design, getattr(design, "memories", ()))
 
 
 def timed(text):
@@ -363,12 +369,12 @@ def timed(text):
     return f"#include <stdint.h>\n#include <x86intrin.h>\nstatic uint64_t ticks[{len(parts)}], calls[{len(parts)}];\n{head}{show}    return 0; }}{tail}"
 
 
-def show_parts(exe, d):
+def show_parts(exe, d, kind):
     """How the time is divided among the modules, by the program of `timed`."""
     r = subprocess.run([exe, "parts", "300"], cwd=d, capture_output=True, text=True, timeout=120, check=True)
     rows = [(m, int(t), int(n)) for m, t, n in (x.split() for x in r.stderr.splitlines())]
     total = sum(t for _, t, _ in rows)
-    print("    parts of c-gr: " + ", ".join(f"{m} {t / total:.1%} ({t / n:.0f} ticks/call)" for m, t, n in rows))
+    print(f"    parts of {kind}: " + ", ".join(f"{m} {t / total:.1%} ({t / n:.0f} ticks/call)" for m, t, n in rows))
 
 
 def build_c(name, kind, design, parts=False):
@@ -376,7 +382,7 @@ def build_c(name, kind, design, parts=False):
     d.mkdir(parents=True, exist_ok=True)
     text = c_main(kind, design)
     (d / "m.c").write_text(timed(text) if parts else text)
-    run = [] if kind in ("c-g", "c-gr") else ["-I", rt.include_dir(), *map(str, rt.source_files())]
+    run = [] if kind in ("c-g", "c-gr", "c-gpr") else ["-I", rt.include_dir(), *map(str, rt.source_files())]
     r = subprocess.run(["gcc", "-O3", "-Wall", "-Wno-unused-function", "m.c", *run, "-o", "m", "-lm"], cwd=d, capture_output=True, text=True)
     (d / "build.log").write_text(r.stderr)
     if r.returncode:
@@ -410,27 +416,29 @@ def main():
     ap.add_argument("configs", nargs="*", default=["rd-32", "rd-64", "wr-32", "wr-64"])
     ap.add_argument("--only", nargs="+", choices=PROGRAMS, default=PROGRAMS)
     ap.add_argument("--buf", type=int, default=1, help="items in each buffer (RV_BUF); the G-form needs 2 for a beat in every clock")
-    ap.add_argument("--room", type=int, default=64, help="items in the channels of the beats, for c-pr and c-gr")
+    ap.add_argument("--room", type=int, default=64, help="items in the channels of the beats, for c-pr, c-gr and c-gpr")
     ap.add_argument("--copies", type=int, default=6)
     ap.add_argument("--ms", type=int, default=60, help="how long each copy repeats the input")
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--parts", action="store_true", help="also show how the time of c-gr is divided among the modules")
+    ap.add_argument("--parts", action="store_true", help="also show how the time of c-gr and c-gpr is divided among the modules")
     a = ap.parse_args()
-    if set(a.configs) - {*CONFIGS, *system.CONFIGS}:
-        ap.error(f"configurations: {' '.join([*CONFIGS, *system.CONFIGS])}")
+    known = [*CONFIGS, *system.CONFIGS, *system.COPY, *system.MANY]
+    if set(a.configs) - {*known}:
+        ap.error(f"configurations: {' '.join(known)}")
     designs = {}
     for c in a.configs:
         if beats := config(c)[0].get("beats"):
-            designs[c] = {"c-g": GDesign(c, RV_BUF=a.buf), "c-gr": RunDesign(c, room={b: a.room for b in beats}, RV_BUF=a.buf)}
+            room = {b: a.room for b in beats}
+            designs[c] = {"c-g": GDesign(c, RV_BUF=a.buf), "c-gr": RunDesign(c, room=room, RV_BUF=a.buf), "c-gpr": system.PRunDesign(c, room=room, RV_BUF=a.buf)}
             continue
         p = Design(c, RV_BUF=a.buf)
         designs[c] = {"c-p": p, "c-g": GDesign(c, RV_BUF=a.buf), "c-pr": Design(c, room=a.room, RV_BUF=a.buf),
-                      "c-gr": RunDesign(c, room={b: a.room for b in p.beats}, RV_BUF=a.buf)}
+                      **{k: f(c, room={b: a.room for b in p.beats}, RV_BUF=a.buf) for k, f in (("c-gr", RunDesign), ("c-gpr", system.PRunDesign))}}
     with ThreadPoolExecutor(2) as ex:
         only = {c: [k for k in a.only if k in designs[c] or k == "rtl-g" or "c-p" in designs[c]] for c in a.configs}
         jobs = [(c, k) for c in a.configs for k in only[c]]
         exes = dict(zip(jobs, ex.map(lambda j: build((*j, designs[j[0]], a.buf)), jobs)))
-        timers = {c: build_c(c, "c-gr", designs[c]["c-gr"], True) for c in a.configs} if a.parts else {}
+        timers = {(c, k): build_c(c, k, designs[c][k], True) for c in a.configs for k in ("c-gr", "c-gpr") if k in only[c]} if a.parts else {}
     failed = False
     for c in a.configs:
         eng, dw, unal = config(c)
@@ -442,7 +450,7 @@ def main():
             for n, v in stim.items():
                 (d / f"{n}.in").write_text("".join(f"{i:x}\n" for i in v))
             beats = eng["count"](stim, dw) if "count" in eng else max(map(len, stim.values()))
-            print(f"\n{c}, {inp}: {sum(len(v) for n, v in stim.items() if n.startswith('desc'))} transfers, {beats} beats\n{'':8}{'ns/beat':>16}{'bench':>7}{'net':>7}{'ns/clock':>10}{'clocks/beat':>13}")
+            print(f"\n{c}, {inp}: {sum(len(v) for n, v in stim.items() if n.startswith(('desc', 'job')))} transfers, {beats} beats\n{'':8}{'ns/beat':>16}{'bench':>7}{'net':>7}{'ns/clock':>10}{'clocks/beat':>13}")
             outs, clocks = {}, {}
             for k in only[c]:
                 best, worst, bare, clocks[k] = measure(exes[c, k], k, d, a.copies, a.ms)
@@ -451,9 +459,14 @@ def main():
                       + (f"{best / n:10.2f}{n / beats:13.3f}" if n else ""), flush=True)
                 outs[k] = {ch.name: items(d / f"{ch.name}.{k}") for ch in next(iter(designs[c].values())).channels if ch.consumer.is_pins}
             ref = next((k for k in only[c] if k != "orig"), "orig")
-            if a.parts:
-                show_parts(timers[c], d)
+            for x, k in timers:
+                if x == c:
+                    show_parts(timers[x, k], d, k)
             for k in only[c]:
+                if "contents" in eng and k[0] == "c":
+                    for b in eng["contents"](d, dw, unal, k):
+                        print(f"    WRONG: {k}: {b}")
+                        failed = True
                 for n, v in outs[k].items():
                     if k == "orig" and c[:2] == "wr" and len(v) == len(outs[ref][n]) and v:
                         diff = sum(x != y for x, y in zip(v, outs[ref][n]))
