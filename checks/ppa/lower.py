@@ -5,7 +5,9 @@
   python checks/ppa/lower.py lead --check --cfg dw32 dw64u     lower and run in the bench: traces must equal the original's
 
 Variants: gform, pform (as written), lead (the G-form with the best option set found in fw-hdl-gpform),
-safe (lead without the one entry that can hang the write engine).
+safe (lead without the one entry that can hang the write engine),
+small (safe with quick short reads, and without 17b: least area at the clock period of the hand-written engines; use this one),
+fast (small with 17b: a shorter period for more area).
 lead-<entry> is lead without that entry, such as lead-wr_eng.aw=0s or lead-17a.
 safe+<port>=<depth> is safe with another buffer at that port, such as safe+rd_addr.cmd=1p.
 A lowered engine is kept and reused while its sources, options and the lowering tools are the same.
@@ -31,7 +33,11 @@ LEAD = {"bypass": "c", "run_compl": "wr_eng.beat", "run_precompute": "rd_addr.is
         "run_q3_fix_on": "9a,10c,10s,11a,13a,13c,13s,17a,17b", "run_port_depth": LEAD_DEPTH}
 # the lead's wr_eng.aw=0s makes W data wait until AW is taken: it hangs with a subordinate that takes W first (bench +awaitw)
 SAFE = {**LEAD, "run_port_depth": LEAD_DEPTH.replace(";wr_eng.aw=0s", "")}
-VARIANTS = {"gform": ("gform", {}), "pform": ("pform", {}), "lead": ("gform", LEAD), "safe": ("gform", SAFE)}
+# short reads in a row need a command buffer that takes a new entry while the last one is still in use
+FAST = {**SAFE, "run_port_depth": SAFE["run_port_depth"] + ";rd_addr.cmd=1p"}
+SMALL = {**FAST, "run_q3_fix_on": FAST["run_q3_fix_on"].replace(",17b", "")}
+VARIANTS = {"gform": ("gform", {}), "pform": ("pform", {}), "lead": ("gform", LEAD), "safe": ("gform", SAFE),
+            "fast": ("gform", FAST), "small": ("gform", SMALL)}
 
 
 def options(side, opts):
