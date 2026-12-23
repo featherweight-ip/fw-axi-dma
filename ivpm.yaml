@@ -6,12 +6,17 @@ package:
   license: Apache-2.0
   default-dep-set: dev
 
-  # Everything listed is pinned, tools included: results shown in the demo must
-  # not change because a dependency moved. (Not pinned: the small Python
-  # packages these pull in, such as pydantic and networkx.) The root's pins win
-  # over the unpinned entries in the dependencies' own manifests; `deps: skip`
-  # keeps a dependency's developer tools out. To move one, edit its commit and
-  # run `ivpm update`, then rerun the baseline.
+  # Our own packages (zuspec-*, fw-hdl-*) follow `main`, as checkouts to edit
+  # and commit in, so results can move with them. `ivpm update` leaves an
+  # existing checkout where it is; to move them all to the latest main:
+  #   ivpm sync && ivpm update
+  # then rerun the checks (README.md). `ivpm status` shows the commits in use;
+  # name them with any result. Everything else is pinned: the reference, the
+  # flow packages, the tools, and fw-proto-axi (the reason is at its entry).
+  # (Except small Python packages these pull in, such as pydantic and
+  # networkx.) To move a pin, edit its commit and run `ivpm update`.
+  # The entries here win over those in the dependencies' own manifests;
+  # `deps: skip` keeps a dependency's developer tools out.
   dep-sets:
   - name: use
     description: The reference design and the AXI protocol kit.
@@ -66,35 +71,35 @@ package:
     # SystemVerilog G-form/P-form -> Zuspec IR -> proofs and RTL
     - name: fw-hdl-spec
       url: https://github.com/featherweight-hdl/fw-hdl-spec.git
-      commit: 9ebe6cc3d3077259d106533efc6b8187d04ae92e
+      branch: main
     - name: fw-hdl-fe-sv
       url: https://github.com/featherweight-hdl/fw-hdl-fe-sv.git
-      commit: 6d6fc17eef03b9141105ffbad86173174273f4bd
+      branch: main
       dep-set: default
     - name: zuspec-ir-core
       url: https://github.com/zuspec/zuspec-ir-core.git
-      commit: 3ae3440ba3da99038838440435343829c8cd6f6d
+      branch: main
       deps: skip
     - name: zuspec-fe-sv
       url: https://github.com/zuspec/zuspec-fe-sv.git
-      commit: 8b706cd2af82be32345e2a96476d232b1e9ba0d0
+      branch: main
       deps: skip
     - name: zuspec-synth
       description: Lowering, equivalence proofs and the solver interface (dv-solve).
       url: https://github.com/zuspec/zuspec-synth.git
-      commit: c0f730dbfaceabe8c90ae52af2ff4a45fe155bbc
+      branch: main
       dep-set: default
     - name: zuspec-be-sv
       url: https://github.com/zuspec/zuspec-be-sv.git
-      commit: 4eadbd49b0d61aa1ebc81a86f3ee773caedfbb7d
+      branch: main
       dep-set: default
     - name: zuspec-dataclasses
       url: https://github.com/zuspec/zuspec-dataclasses.git
-      commit: e2ccd3e7a3f131a23d6be8caeaefb11cc4a52eb8
+      branch: main
       dep-set: default
     - name: zuspec-be-py
       url: https://github.com/zuspec/zuspec-be-py.git
-      commit: c7d1053a4ad8886b78f9fb853e5553e80c595148
+      branch: main
       deps: skip
 
     # Flow

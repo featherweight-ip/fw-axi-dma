@@ -20,7 +20,7 @@ The original is not copied here: it comes from `packages/verilog-axi`, unmodifie
 ## Running
 
 ```
-ivpm update && direnv allow                  # dependencies and tools, all pinned in ivpm.yaml
+ivpm update && direnv allow                  # dependencies and tools, as listed in ivpm.yaml
 direnv exec . python bench/run.py            # baseline: original, G-form, P-form; 4 configurations x 3 seeds
 direnv exec . checks/hang/run.sh             # hang check: 13 cases against their expected verdicts, about 25 s
 direnv exec . python bench/run.py gform --mutant rd-pace --strict    # a planted bug the normal bench misses
@@ -28,3 +28,17 @@ direnv exec . python bench/run.py gform --mutant rd-pace --strict    # a planted
 
 The baseline passes when every run is clean and each model's AXI trace (all AR, all AW, every byte written) equals the
 original's. The first run builds 12 simulators, two at a time.
+
+### Versions
+
+The original and the tools are pinned in `ivpm.yaml`. Our own packages (`zuspec-*`, `fw-hdl-*`) follow their `main`, so
+results can move with them. Their folders in `packages/` are ordinary checkouts of `main`, to edit and commit in.
+
+```
+ivpm sync && ivpm update                     # move our packages to the latest main (update alone leaves a checkout as it is)
+ivpm status                                  # the commit of each package in use
+```
+
+`ivpm sync` skips a checkout with a detached HEAD: run `git switch main` in it first. After a move, run the checks again.
+`packages/package-lock.json` records the exact commits (`commit_resolved`) but is not in git, so a report of area, speed or
+check results must name the commits of the `zuspec-*` and `fw-hdl-*` packages it used.
