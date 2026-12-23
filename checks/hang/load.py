@@ -31,7 +31,7 @@ def load(files, top, defines=None, edit=None):
         t = f.read_text()
         if edit and f.name in edit:
             t = edit[f.name](t)
-        c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(head + t, f.name))
+        c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(f'{head}`line 1 "{f}" 0\n{t}', str(f)))
     errs = [d for d in c.getAllDiagnostics() if d.isError()]
     if errs:
         raise SystemExit(f"slang: {[str(d.code) for d in errs][:5]}")
