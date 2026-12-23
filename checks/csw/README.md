@@ -19,3 +19,6 @@ python checks/csw/pform.py rd-64u --seed 2 --stall 70
 - A length of 0 is in the input of the write engine (no burst, no status, the frame is dropped), not of the read engine.
 - Simulation only: this is a test, not a proof.
 - Another engine is one entry in `ENGINES`: its files, its top, its input.
+
+`speed.py` measures how fast both forms run, as C and in Verilator at full optimization, beside verilog-axi's engine, on the same
+input and with the cost of the bench on its own. `--buf 2` gives the G-form a beat in every clock.

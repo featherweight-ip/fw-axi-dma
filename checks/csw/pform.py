@@ -44,8 +44,8 @@ def pack(*fields):
     return v
 
 
-def transfers(rng, strb, unal, n):
-    """Addresses and lengths, with those that are likely to go wrong made likely."""
+def transfers(rng, strb, unal, n, big):
+    """Addresses and lengths, with those that are likely to go wrong made likely. ``big``: one of them is 590 KB."""
     edges = [k * strb + d for k in (1, 2, 15, 16, 17, 32) for d in (-1, 0, 1)]
     for i in range(n):
         size = rng.choice([rng.randint(1, 3 * strb), rng.choice(edges), rng.randint(1, 700)])
@@ -53,15 +53,15 @@ def transfers(rng, strb, unal, n):
         if rng.random() < .2:                       # ends at the next 4 KB boundary, or a byte beside it
             addr = addr & ~0xfff | 0x1000 - rng.randint(1, 80)
             size = max(1, 0x1000 - (addr & (0xfff if unal else 0xfff & -strb)) + rng.randint(-1, 1))
-        if i == n // 2:
+        if big and i == n // 2:
             size, addr = 0x90003, 0xfffffff1        # the upper bits of the counters, and an address that wraps
         yield addr, size
 
 
-def read_stimulus(rng, dw, unal, n=250):
+def read_stimulus(rng, dw, unal, n=250, big=True):
     """Descriptors, and exactly the R beats they need."""
     strb, desc, beats = dw // 8, [], 0
-    for addr, size in transfers(rng, strb, unal, n):
+    for addr, size in transfers(rng, strb, unal, n, big):
         desc.append(pack((addr, AW), (size, 20), (rng.getrandbits(8), 8), (rng.getrandbits(8), 8),
                          (rng.getrandbits(8), 8), (rng.getrandbits(1), 1)))
         beats += (size + (addr % strb if unal else 0) - 1) // strb + 1
@@ -69,18 +69,18 @@ def read_stimulus(rng, dw, unal, n=250):
     return {"desc": desc, "r": [pack((rng.getrandbits(dw), dw), (x, 2)) for x in resp]}
 
 
-def write_stimulus(rng, dw, unal, n=250):
+def write_stimulus(rng, dw, unal, n=250, big=True, zero=.03):
     """Descriptors, one AXIS frame for each, and exactly the B responses they need (one per burst). A frame ends with
     the transfer, before it (the engine then stops after that burst) or after it (the engine drops the rest)."""
     strb, desc, axis, bursts = dw // 8, [], [], 0
     full = (1 << strb) - 1
-    for i, (addr, size) in enumerate(transfers(rng, strb, unal, n)):
-        if rng.random() < .03:
+    for i, (addr, size) in enumerate(transfers(rng, strb, unal, n, big)):
+        if rng.random() < zero:
             size = 0                                # no burst and no status; the frame is dropped
         desc.append(pack((addr, AW), (size, 20), (rng.getrandbits(8), 8)))
         need = (size + strb - 1) // strb            # the beats the engine takes before it drops the rest
         beats, last = need, full >> -size % strb
-        if i != n // 2 and rng.random() < .4:
+        if not (big and i == n // 2) and rng.random() < .4:
             beats = rng.choice([rng.randint(1, max(1, need)), need - 1, need + 1, need + rng.randint(1, 9)])
             last = full >> rng.randrange(strb)
         beats = max(1, beats)

@@ -1,0 +1,379 @@
+"""How fast an engine runs: Verilator at full optimization against the C, on the same input, without stalls.
+
+    python checks/csw/speed.py [rd-32 rd-64 wr-32 wr-64 ..] [--buf N] [--copies N] [--only NAME ..]
+
+Programs: `orig` (verilog-axi's engine with our pins), `rtl-p` and `rtl-g` (our two forms), all three Verilated with -O3, no
+trace, no assertions (our sources need `--timing`: the tasks of `rv_if` wait for the clock); `c-p` and `c-g`, the generated C with -O3. All of them read their input from arrays and
+write their output to arrays, both filled or read outside the timed part, and are driven by the simplest loop there is.
+What that costs alone is measured too, in the same program: `bench`, for Verilator the same loop around an empty model with
+the same pins, for C one copy of all items in and out.
+
+Inputs: `long`, that of `pform.py`, where nearly all beats belong to one transfer of 590 KB; `short`, the same mix
+without it (up to about 700 bytes, some to the end of a 4 KB page). A beat is an item of the busiest input (R or AXIS).
+
+The speed of a small simulator varies up to 2x between identical copies of its file (cache placement), so several copies
+run, one at a time; each repeats the input for a while and gives its fastest pass. Shown: the best copy, and the worst in
+brackets. The output items of the last pass must be the same in all programs, and `c-g` must need the clocks of `rtl-g`.
+One exception: from the original write engine only the number of items must agree. It ignores a partial `tkeep` in the middle
+of a frame and reports another length for some short frames; how many items differ is shown.
+
+Output: `rundir/csw/speed/`. Verilated programs are kept until their sources change."""
+import argparse
+import hashlib
+import random
+import re
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+import zuspec.rt.core as rt
+from gform import GDesign
+from pform import CONFIGS, ROOT, Design, config, defines, items, sources
+
+OUT = ROOT / "rundir/csw/speed"
+PROGRAMS = ("orig", "rtl-p", "rtl-g", "c-p", "c-g")
+INPUTS = {"long": {}, "short": dict(n=2000, big=False)}
+NO_ZERO = {"wr": dict(zero=0)}      # the original write engine runs away on a transfer of length 0
+
+# Both languages: arrays of items in the program's own type T_<k>, and the passes. The includer defines `from_<k>`, `to_<k>`
+# (from and to u128), `learn` (one pass that ends when nothing moves), `pass` and `bench`; these return the clocks.
+COMMON = """
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+typedef unsigned __int128 u128;
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e9 + t.tv_nsec; }
+static long get_items(const char *name, u128 **v) {
+    char s[200]; long n = 0, cap = 1024;
+    snprintf(s, sizeof(s), "%s.in", name);
+    FILE *f = fopen(s, "r"); if (!f) { perror(s); exit(2); }
+    *v = (u128 *)malloc(cap * sizeof(u128));
+    while (fgets(s, sizeof(s), f)) {
+        u128 x = 0; for (char *p = s; *p > ' '; p++) x = x << 4 | (u128)(*p <= '9' ? *p - '0' : *p - 'a' + 10);
+        if (n == cap) *v = (u128 *)realloc(*v, (cap *= 2) * sizeof(u128));
+        (*v)[n++] = x; }
+    fclose(f); return n; }
+static FILE *out_file(const char *name, const char *ext) {
+    char s[200]; snprintf(s, sizeof(s), "%s.%s", name, ext);
+    FILE *f = fopen(s, "w"); if (!f) { perror(s); exit(2); } return f; }
+static void put_hex(FILE *f, u128 v) { fprintf(f, "%llx%016llx\\n", (unsigned long long)(v >> 64), (unsigned long long)v); }
+static void die(const char *s) { fprintf(stderr, "%s\\n", s); exit(1); }
+"""
+CHANNEL = """static T_{k} *v_{k}; static long i_{k}, n_{k}, max_{k};   /* items, those done in this pass, those there are, room */
+"""
+MAIN = """
+int main(int argc, char **argv) {{
+    if (argc != 3) return 2;
+    double budget = atof(argv[2]) * 1e6, best = 1e30, bare = 1e30, t0, t1, end; long clocks, total = 0;
+{load}
+    begin();
+    learn();
+{learned}
+    end = now() + budget;
+    for (int r = 0; r < 3 || now() < end; r++) {{
+        t0 = now(); clocks = pass(total); t1 = now();
+        if (t1 - t0 < best) best = t1 - t0;
+{same}
+    }}
+{dump}
+    end = now() + budget / 4;
+    for (int r = 0; r < 3 || now() < end; r++) {{ t0 = now(); bench(total); t1 = now(); if (t1 - t0 < bare) bare = t1 - t0; }}
+    printf("%.0f %.0f %ld\\n", best, bare, clocks);
+    return 0; }}
+"""
+
+
+def main_text(chans):
+    """`main` and the declarations before it. The items of the output channels are counted in `learn`."""
+    load, learned, same, dump = [], [], [], []
+    for k, c in enumerate(chans):
+        if c.producer.is_pins:
+            load.append(f'    {{ u128 *x; n_{k} = get_items("{c.name}", &x); v_{k} = (T_{k} *)malloc(n_{k} * sizeof(T_{k}) + 64);\n'
+                        f"      for (long i = 0; i < n_{k}; i++) from_{k}(&v_{k}[i], x[i]);\n      free(x); max_{k} = n_{k}; total += n_{k}; }}")
+            learned.append(f'    if (i_{k} != n_{k}) die("input left: {c.name}");')
+        elif c.consumer.is_pins:
+            learned.append(f"    n_{k} = i_{k};")
+            dump.append(f'    {{ FILE *f = out_file("{c.name}", argv[1]); for (long i = 0; i < n_{k}; i++) put_hex(f, to_{k}(&v_{k}[i])); fclose(f); }}')
+        if c.producer.is_pins or c.consumer.is_pins:
+            same.append(f'        if (i_{k} != n_{k}) die("another number of items: {c.name}");')
+    # room for outputs: never more than a few items per input item (checked in the learning pass)
+    for k, c in enumerate(chans):
+        if c.consumer.is_pins:
+            load.append(f"    max_{k} = 2 * total + 1000; v_{k} = (T_{k} *)calloc(max_{k}, sizeof(T_{k}));")
+    learned.append("    total = " + " + ".join(f"n_{k}" for k, c in enumerate(chans) if c.producer.is_pins or c.consumer.is_pins) + ";")
+    return MAIN.format(load="\n".join(load), learned="\n".join(learned), same="\n".join(same), dump="\n".join(dump))
+
+
+# ---- Verilator
+
+RTL_LOOP = """
+template <class T> static void from(T *w, u128 v) {{ if constexpr (std::is_integral_v<T>) *w = (T)v;
+    else for (size_t i = 0; i < sizeof(T) / 4; i++) (*w)[i] = (uint32_t)(v >> 32 * i); }}
+template <class T> static u128 to(const T *w) {{ if constexpr (std::is_integral_v<T>) return *w;
+    else {{ u128 v = 0; for (int i = sizeof(T) / 4 - 1; i >= 0; i--) v = v << 32 | (*w)[i]; return v; }} }}
+{conv}
+/* The same pins with nothing behind them: every input is taken, every output is there until its items are out. */
+struct Empty {{
+    CData clk, rst; {pins}
+    __attribute__((noinline)) void eval() {{ asm volatile("" ::: "memory"); if (!clk) {{ {empty} }} }}
+}};
+static V{top} *dut; static Empty empty;
+template <bool LEARN, class D> static long loop(D &d, long left) {{
+    long n = 0, idle = 0;
+{first}
+    for (;;) {{
+        d.clk = 0; d.eval();
+        int moved = 0;
+{move}
+        d.clk = 1; d.eval(); n++;
+{next}
+        if (LEARN) {{ idle = moved ? 0 : idle + 1; if (idle == 2000) break; }}
+        else {{ left -= moved; if (!left) break; if (n > 100000000) die("the model hangs"); }}
+    }}
+    return n; }}
+static void begin() {{
+    dut = new V{top}; auto &d = *dut;
+{ready}
+    d.rst = 1; for (int i = 0; i < 10; i++) {{ d.clk = i & 1; d.eval(); }}
+    d.rst = 0; }}
+static void learn() {{ loop<true>(*dut, 0); }}
+static long pass(long total) {{ return loop<false>(*dut, total); }}
+static void bench(long total) {{ loop<false>(empty, total); }}
+"""
+
+
+def original(eng, unal):
+    """verilog-axi's engine and the wrapper that gives it our pins."""
+    side, top = eng["top"][:2], eng["top"]
+    core = (ROOT / f"packages/verilog-axi/rtl/axi_dma_{side}.v").read_text().replace("`default_nettype none", "").replace("`resetall", "")
+    if unal:
+        core, n = re.subn(r"(parameter ENABLE_UNALIGNED = )0", r"\g<1>1", core)
+        assert n == 1, n
+    pkg = next(f for f in sources(eng, "gform") if f.name.endswith("_types_pkg.sv"))
+    return {pkg.name: pkg.read_text(), f"axi_dma_{side}.v": core, f"{top}.sv": (ROOT / f"checks/ppa/orig/{top}.sv").read_text()}
+
+
+def rtl_main(eng, design):
+    top, conv, pins, empty, first, move, nxt, ready, chan = eng["top"], [], [], [], [], [], [], [], ""
+    for k, c in enumerate(design.channels):
+        if not (c.producer.is_pins or c.consumer.is_pins):
+            continue
+        p = (c.producer if c.producer.is_pins else c.consumer).pins
+        v, r, x = p["valid"], p["ready"], p["data"]
+        chan += f"typedef std::remove_reference_t<decltype(V{top}::{x})> T_{k};\n" + CHANNEL.format(k=k)
+        pins.append(f"CData {v}, {r}; T_{k} {x};")
+        conv.append(f"static void from_{k}(T_{k} *w, u128 v) {{ from(w, v); }}\nstatic u128 to_{k}(const T_{k} *w) {{ return to(w); }}")
+        first.append(f"    i_{k} = 0;")
+        if c.producer.is_pins:
+            empty.append(f"{r} = 1;")
+            first.append(f"    d.{v} = n_{k} > 0; if (n_{k}) d.{x} = v_{k}[0];")
+            move.append(f"        bool x_{k} = d.{v} & d.{r}; moved += x_{k};")
+            nxt.append(f"        if (x_{k}) {{ if (++i_{k} < n_{k}) d.{x} = v_{k}[i_{k}]; else d.{v} = 0; }}")
+        else:
+            empty.append(f"{v} = i_{k} < n_{k};")
+            ready.append(f"    d.{r} = 1;")
+            move.append(f'        if (d.{v}) {{ if (LEARN && i_{k} >= max_{k}) die("too many items"); v_{k}[i_{k}++] = d.{x}; moved++; }}')
+    return (f'#include <type_traits>\n#include "V{top}.h"\ndouble sc_time_stamp() {{ return 0; }}\n' + COMMON + chan
+            + RTL_LOOP.format(top=top, **{n: "\n".join(t) for n, t in dict(conv=conv, first=first, move=move, next=nxt, ready=ready).items()},
+                              pins=" ".join(pins), empty=" ".join(empty)) + main_text(design.channels))
+
+
+def build_rtl(name, kind, design, buf):
+    eng, dw, unal = config(name)
+    src = original(eng, unal) if kind == "orig" else {f.name: f.read_text() for f in sources(eng, {"rtl-p": "pform", "rtl-g": "gform"}[kind])}
+    src["main.cpp"] = rtl_main(eng, design)
+    # the options of bench/sizing/run.sh
+    cmd = ["verilator", "--cc", "--exe", "--build", "-j", "1", "-O3", "--x-assign", "fast", "--x-initial", "fast", "--no-assert", "--no-timing" if kind == "orig" else "--timing",
+           "-Wno-fatal", "-Wno-lint", "-Wno-style", "-Wno-MULTIDRIVEN", "-CFLAGS", "-O3", "-MAKEFLAGS", "OPT_FAST=-O3",
+           "--top-module", eng["top"], *(f"-D{k}={v}" for k, v in {**defines(dw, unal), "RV_BUF": buf}.items()), "--Mdir", "obj", "-o", "../m", *src]
+    ver = subprocess.run(["verilator", "--version"], capture_output=True, text=True, check=True).stdout
+    d = OUT / f"{name}-{kind}-{hashlib.sha256(repr((ver, cmd, src)).encode()).hexdigest()[:12]}"
+    if not (d / "ok").exists():
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+        for f, t in src.items():
+            (d / f).write_text(t)
+        r = subprocess.run(cmd, cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        (d / "build.log").write_text(r.stdout)
+        if r.returncode:
+            raise SystemExit(f"Verilator: {d}/build.log\n" + "\n".join(r.stdout.splitlines()[-8:]))
+        (d / "ok").touch()
+    return d / "m"
+
+
+# ---- C
+
+C_BENCH = """
+static void bench(long total) {{ (void)total;
+{bare}
+}}
+"""
+# One clock per turn; the engine is left out where it says that it has nothing to do.
+G_LOOP = """
+static eng_t t;
+static int more = 1;
+static void begin(void) {{ eng_init(&t); eng_reset(&t); }}
+static inline __attribute__((always_inline)) long loop(const int LEARN, long left) {{
+    long n = 0, idle = 0;
+{first}
+    for (;;) {{
+        int moved = 0;
+{pins}
+        if (more) more = eng_edge(&t);
+        n++;
+        if (LEARN) {{ idle = moved ? 0 : idle + 1; if (idle == 2000) break; }}
+        else {{ left -= moved; if (!left) break; if (n > 100000000) die("the model hangs"); }}
+    }}
+    return n; }}
+static void learn(void) {{ loop(1, 0); }}
+static long pass(long total) {{ return loop(0, total); }}
+"""
+P_FEED = """static zsp_frame_t *feed_{k}(zsp_timebase_t *tb, zsp_thread_t *th, int idx, va_list *a) {{ (void)a;
+    if (!idx) return start(th, feed_{k});
+    while (ch_{k}.n < {cap}) {{
+        if (i_{k} == n_{k}) return zsp_timebase_return(th, 0);
+        ch_{k}.q[ch_{k}.w] = v_{k}[i_{k}++]; {c}_push(tb, &ch_{k}); }}
+    ch_{k}.putter = th; th->flags |= ZSP_THREAD_FLAGS_BLOCKED; return th->leaf; }}
+"""
+P_DRAIN = """static zsp_frame_t *drain_{k}(zsp_timebase_t *tb, zsp_thread_t *th, int idx, va_list *a) {{ (void)a;
+    if (!idx) return start(th, drain_{k});
+    while (ch_{k}.n) {{
+        if (learning && i_{k} >= max_{k}) die("too many items");
+        v_{k}[i_{k}++] = ch_{k}.q[ch_{k}.r]; {c}_pop(tb, &ch_{k}); }}
+    ch_{k}.getter = th; th->flags |= ZSP_THREAD_FLAGS_BLOCKED; return th->leaf; }}
+"""
+P_LOOP = """
+static void begin(void) {{ zsp_alloc_malloc_init(&al); zsp_timebase_init(&tb, &al, ZSP_TIME_NS);
+{threads} }}
+static long pass(long total) {{ (void)total;
+{first}
+    while (zsp_timebase_run(&tb)) ;
+    return 0; }}
+static void learn(void) {{ learning = 1; pass(0); learning = 0; }}
+"""
+
+
+def c_main(kind, design):
+    """The generated C with its driver."""
+    types, chan, bare, body = design.prog.types, "", [], ""
+    ends = [(k, c, design.ctype[c.name]) for k, c in enumerate(design.channels) if c.producer.is_pins or c.consumer.is_pins]
+    for k, ch, c in ends:
+        s = c.item.struct
+        chan += (f"typedef {types.store(c.item)} T_{k};\n" + CHANNEL.format(k=k)
+                 + (f"static void from_{k}(T_{k} *w, u128 v) {{ *w = {types.unpack(c.item, 'v') if s else 'v'}; }}\n" if ch.producer.is_pins
+                    else f"static u128 to_{k}(const T_{k} *w) {{ return {types.pack(c.item, '(*w)') if s else '*w'}; }}\n"))
+        bare.append(f"    for (long i = 0; i < n_{k}; i++) {{ static T_{k} x; " + (f"x = v_{k}[i];" if ch.producer.is_pins else f"v_{k}[i] = x;")
+                    + ' asm volatile("" :: "m"(x) : "memory"); }')
+    first = [f"    i_{k} = 0;" for k, _, _ in ends]
+    if kind == "c-g":
+        pins = []
+        for k, ch, c in ends:
+            x, f = f"&t.c_{ch.name}", c.c_name
+            pins.append(f"        if (i_{k} < n_{k} && {f}_room({x})) {{ {f}_load({x}, v_{k}[i_{k}++]); more = 1; moved++; }}" if ch.producer.is_pins else
+                        f'        if ({f}_has({x})) {{ if (LEARN && i_{k} >= max_{k}) die("too many items"); v_{k}[i_{k}++] = *{f}_item({x}); '
+                        f"{f}_pop({x}); more = 1; moved++; }}")
+        body = G_LOOP.format(first="\n".join(first), pins="\n".join(pins))
+    else:
+        num, threads = {c.name: k for k, c in enumerate(design.channels)}, []
+        body = ('#include "zsp_alloc.h"\nstatic zsp_alloc_t al; static zsp_timebase_t tb; static int learning;\n'
+                "static zsp_frame_t *start(zsp_thread_t *th, zsp_task_func f) { zsp_frame_t *r = zsp_timebase_alloc_frame(th, 8, f); r->idx = 1; return r; }\n"
+                + "".join(f"static {design.ctype[n].c_name} ch_{k};\n" for n, k in num.items()))
+        for k, ch, c in ends:
+            body += (P_FEED if ch.producer.is_pins else P_DRAIN).format(k=k, c=c.c_name, cap=getattr(ch, "capacity"))
+            (first if ch.producer.is_pins else threads).append(
+                f"    zsp_timebase_thread_create(&tb, {'feed' if ch.producer.is_pins else 'drain'}_{k}, 0);")
+        for inst, ports in design.ports.items():
+            threads.append(f"    static eng_{inst}_ports_t p_{inst}; " + " ".join(f"p_{inst}.{p} = &ch_{num[n]};" for p, n in ports.items())
+                           + f" zsp_timebase_thread_create(&tb, eng_{inst}, 0, &p_{inst});")
+        body += P_LOOP.format(threads="\n".join(threads), first="\n".join(first))
+    return design.prog.text() + COMMON + chan + body + C_BENCH.format(bare="\n".join(bare)) + main_text(design.channels)
+
+
+def build_c(name, kind, design):
+    d = OUT / f"{name}-{kind}"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "m.c").write_text(c_main(kind, design))
+    run = [] if kind == "c-g" else ["-I", rt.include_dir(), *map(str, rt.source_files())]
+    r = subprocess.run(["gcc", "-O3", "-Wall", "-Wno-unused-function", "m.c", *run, "-o", "m", "-lm"], cwd=d, capture_output=True, text=True)
+    (d / "build.log").write_text(r.stderr)
+    if r.returncode:
+        raise SystemExit(f"gcc: {d}/build.log\n{r.stderr[:1500]}")
+    return d / "m"
+
+
+# ---- measuring
+
+def build(job):
+    name, kind, designs, buf = job
+    return build_c(name, kind, designs[kind]) if kind[0] == "c" else build_rtl(name, kind, designs["c-p"], buf)
+
+
+def measure(exe, kind, d, copies, ms):
+    """The passes of several copies of a program: (best ns, worst ns, ns of the bench alone, clocks)."""
+    res = []
+    for i in range(copies):
+        x = exe.with_name(f"copy{i}")
+        shutil.copy(exe, x)
+        r = subprocess.run([x, kind, str(ms)], cwd=d, capture_output=True, text=True, timeout=120)
+        x.unlink()
+        if r.returncode:
+            raise SystemExit(f"{exe}, in {d}: stops with {r.returncode}: {r.stderr[:300]}")
+        res.append([float(v) for v in r.stdout.split()])
+    return min(r[0] for r in res), max(r[0] for r in res), min(r[1] for r in res), int(res[0][2])
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("configs", nargs="*", default=["rd-32", "rd-64", "wr-32", "wr-64"])
+    ap.add_argument("--only", nargs="+", choices=PROGRAMS, default=PROGRAMS)
+    ap.add_argument("--buf", type=int, default=1, help="items in each buffer (RV_BUF); the G-form needs 2 for a beat in every clock")
+    ap.add_argument("--copies", type=int, default=6)
+    ap.add_argument("--ms", type=int, default=60, help="how long each copy repeats the input")
+    ap.add_argument("--seed", type=int, default=1)
+    a = ap.parse_args()
+    if set(a.configs) - set(CONFIGS):
+        ap.error(f"configurations: {' '.join(CONFIGS)}")
+    designs = {c: {"c-p": Design(c, RV_BUF=a.buf), "c-g": GDesign(c, RV_BUF=a.buf)} for c in a.configs}
+    with ThreadPoolExecutor(2) as ex:
+        jobs = [(c, k) for c in a.configs for k in a.only]
+        exes = dict(zip(jobs, ex.map(lambda j: build((*j, designs[j[0]], a.buf)), jobs)))
+    failed = False
+    for c in a.configs:
+        eng, dw, unal = config(c)
+        for inp, how in INPUTS.items():
+            d = OUT / f"{c}-in-{inp}"
+            shutil.rmtree(d, ignore_errors=True)
+            d.mkdir()
+            stim = eng["stimulus"](random.Random(a.seed), dw, unal, **how, **NO_ZERO.get(c[:2], {}))
+            for n, v in stim.items():
+                (d / f"{n}.in").write_text("".join(f"{i:x}\n" for i in v))
+            beats = max(map(len, stim.values()))
+            print(f"\n{c}, {inp}: {len(stim['desc'])} transfers, {beats} beats\n{'':8}{'ns/beat':>16}{'bench':>7}{'net':>7}{'ns/clock':>10}{'clocks/beat':>13}")
+            outs, clocks = {}, {}
+            for k in a.only:
+                best, worst, bare, clocks[k] = measure(exes[c, k], k, d, a.copies, a.ms)
+                n = clocks[k]
+                print(f"{k:8}{best / beats:8.2f} ({worst / beats:5.1f}){bare / beats:7.2f}{(best - bare) / beats:7.2f}"
+                      + (f"{best / n:10.2f}{n / beats:13.3f}" if n else ""), flush=True)
+                outs[k] = {ch.name: items(d / f"{ch.name}.{k}") for ch in designs[c]["c-p"].channels if ch.consumer.is_pins}
+            ref = next((k for k in a.only if k != "orig"), "orig")
+            for k in a.only:
+                for n, v in outs[k].items():
+                    if k == "orig" and c[:2] == "wr" and len(v) == len(outs[ref][n]) and v:
+                        diff = sum(x != y for x, y in zip(v, outs[ref][n]))
+                        print(f"    orig: {n}: {len(v)} items as in {ref}, {diff} of them with other contents" if diff else "", end="\n" if diff else "")
+                        continue
+                    if v != outs[ref][n] or not v:
+                        i = next((i for i, (x, y) in enumerate(zip(v, outs[ref][n])) if x != y), min(len(v), len(outs[ref][n])))
+                        print(f"    DIFFERENT: {n}: {k} has {len(v)} items, {ref} {len(outs[ref][n])}; first difference at item {i}")
+                        failed = True
+            if clocks.get("c-g", 0) != clocks.get("rtl-g", clocks.get("c-g", 0)):
+                print(f"    DIFFERENT: c-g needs {clocks['c-g']} clocks, rtl-g {clocks['rtl-g']}")
+                failed = True
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())
