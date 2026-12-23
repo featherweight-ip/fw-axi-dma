@@ -392,15 +392,15 @@ TB = """module tb;
   end
 endmodule
 """
-DRIVE = """  int in_{n}; bit end_{n}; bit [{w}-1:0] v_{n};
-  initial in_{n} = $fopen("{n}.in", "r");
+DRIVE = """  int in_{v}; bit end_{v}; bit [{w}-1:0] v_{v};
+  initial in_{v} = $fopen("{n}.in", "r");
   always @(posedge clk)
     if (rst) {valid} <= 0;
     else if (!{valid} || {ready}) begin
       {valid} <= 0;
-      if (!end_{n} && $urandom_range(99) >= stall) begin
-        if ($fscanf(in_{n}, "%h", v_{n}) == 1) begin {valid} <= 1; {data} <= v_{n}; end
-        else end_{n} = 1;
+      if (!end_{v} && $urandom_range(99) >= stall) begin
+        if ($fscanf(in_{v}, "%h", v_{v}) == 1) begin {valid} <= 1; {data} <= v_{v}; end
+        else end_{v} = 1;
       end
     end"""
 
@@ -416,8 +416,8 @@ def build_rtl(name, design):
                 decl.append(f"  bit {p['valid']}, {p['ready']}; bit [{w}-1:0] {p['data']};")
                 pins += [f", .{x}({x})" for x in p.values()]
         if ch.producer.is_pins:
-            body.append(DRIVE.format(n=n, w=w, **ch.producer.pins))
-            finish.append(f'      if (!end_{n} || {ch.producer.pins["valid"]}) $display("unread {n}");')
+            body.append(DRIVE.format(n=n, v=v, w=w, **ch.producer.pins))
+            finish.append(f'      if (!end_{v} || {ch.producer.pins["valid"]}) $display("unread {n}");')
             finish.append(f'      if (dut.{n}.has) $display("left {n}");')
         if ch.consumer.is_pins:
             body.append(f"  always @(posedge clk) {ch.consumer.pins['ready']} <= $urandom_range(99) >= stall;")
