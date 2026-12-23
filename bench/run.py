@@ -49,8 +49,8 @@ def build(design, cfg, buf=1, mutant=None, maxout=4, swap=(), aw=None):
     the design's files of the same name (before the mutant's edit)."""
     texts = {f: f.read_text() for f in sources(design)}
     for new in map(Path, swap):
-        f = ROOT / "model" / design / new.name
-        if f not in texts:
+        f = next((f for f in texts if f.name == new.name and ROOT / "model" in f.parents), None)
+        if not f:
             raise SystemExit(f"--with {new}: {design} has no {new.name}")
         texts[f] = new.read_text()
     if mutant:
