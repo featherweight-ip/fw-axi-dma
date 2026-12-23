@@ -1,18 +1,50 @@
-"""Copy channels that share one memory (`model/system/copy_sys.sv`): what `system.py` needs for its configurations `copy-*` (one
-channel), `copy2-*`, `copy4-*` and `copy8-*`.
+"""Copy channels that share memories (`model/system/copy_sys.sv`): what `system.py` needs for its configurations `copy-*` (one
+channel), `copy2-*`, `copy4-*` and `copy8-*`, and those with several memories, `copy1m2-*` to `copy8m4-*` (channels, memories).
 
 Jobs that are under way together must not overlap, also those of different channels, and the input here does not wait for `done`.
 So every source is in the upper half of the memory, which nothing writes, and the destinations of each channel are in its own part of
-the lower half; or either is outside the memory. `contents` computes the memory at the end and every `done` from the jobs and the
+the lower half; or either is outside the memory. With several memories see `between`. `contents` computes the memory at the end and every `done` from the jobs and the
 first memory alone."""
 from pform import AW, ENGINES, items, pack, split, transfers
 
-MEM = 1 << 16       # bytes, at address 0 (`MEM_AW` of ram); outside, reads give 0 and nothing is stored
+MEM = 1 << 16       # bytes of each memory, the first at address 0 (`MEM_AW` of ram); outside, reads give 0 and nothing is stored
 HALF = MEM // 2
 JOB = (AW, AW, 20, 8)       # copy_job_t: src, dst, len, tag
 
 
-def stimulus(channels):
+def names(mems):
+    """The memories, as instances and as the first part of the names of their channels."""
+    return [f"mem{m}" for m in range(mems)] if mems > 1 else ["mem"]
+
+
+def memories(mems):
+    return [f"{x}.mem" for x in names(mems)]
+
+
+def between(rng, src, dst, size, part, mems, ch):
+    """Source and destination of a job with several memories, each in any of them. Sources are in the upper half of memories 0 and 2
+    and in the lower half of 1 and 3, destinations in the other halves. So a source can cross from 0 to 1 and from 2 to 3, and a
+    destination from 1 to 2 and over the end of the last one. The parts of the channels stand in opposite order in 1 and 3: then
+    channel 0 has both sides of each place where a destination can cross."""
+    def outside(addr):
+        return rng.choice([mems * MEM, (1 << AW - 1) + addr % (1 << AW - 2)])
+
+    if size >= 0x90000:                         # reads nothing; from the last addresses into the start of the first memory
+        return mems * MEM + src % 0x1000, (1 << AW) - size + rng.randint(1, part), size
+    size = min(size, part)
+    m, where = rng.randrange(mems), rng.random()
+    src = outside(src) if where < .04 else (m | 1) * MEM - rng.randint(1, max(size - 1, 1)) if where < .15 else m * MEM + (not m & 1) * HALF + min(src % HALF, HALF - size)
+    m, where = rng.randrange(mems), rng.random()
+    if where < .04:
+        dst = outside(dst)
+    elif where < .15 and not ch:
+        dst = rng.randrange(0, mems + 1, 2) * MEM - rng.randint(1, max(size - 1, 1))
+    else:
+        dst = m * MEM + (HALF + (HALF // part - 1 - ch) * part if m & 1 else ch * part) + min(dst % part, part - size)
+    return src, dst % (1 << AW), size
+
+
+def stimulus(channels, mems=1):
     part = HALF // channels
 
     def jobs(rng, dw, unal, n, big, ch):
@@ -22,7 +54,9 @@ def stimulus(channels):
             return rng.choice([MEM, (1 << AW - 1) + addr % (1 << AW - 2)])
 
         for (src, size), (dst, _) in zip(transfers(rng, dw // 8, unal, n, big), transfers(rng, dw // 8, unal, n, False)):
-            if size >= 0x90000:                         # from the upper half far over the end; from the last addresses into the lower half
+            if mems > 1:
+                src, dst, size = between(rng, src, dst, size, part, mems, ch)
+            elif size >= 0x90000:                       # from the upper half far over the end; from the last addresses into the lower half
                 src, dst = HALF + src % 0x1000, (1 << AW) - size + rng.randint(1, part)
             else:
                 size = min(size, part)
@@ -34,29 +68,31 @@ def stimulus(channels):
                 size = 0
             yield pack(*zip((src, dst, size, rng.getrandbits(8)), JOB))
 
-    def f(rng, dw, unal, n=max(200 // channels, 60), big=True):
-        """The jobs of each channel, and what the memory holds."""
-        return {"mem.mem": [rng.getrandbits(dw) for _ in range(MEM * 8 // dw)],
+    def f(rng, dw, unal, n=max(200 // channels, 60) if mems == 1 else max(400 // channels, 100), big=mems == 1 or channels == 1):
+        """The jobs of each channel, and what the memory holds. Several channels at several memories: no 590 KB job, in which channel 0
+        would run alone most of the time, but more jobs, so that all pairs of memories are in use at the same time."""
+        return {**{m: [rng.getrandbits(dw) for _ in range(MEM * 8 // dw)] for m in memories(mems)},
                 **{f"job{ch}": list(jobs(rng, dw, unal, n, big and not ch, ch)) for ch in range(channels)}}
     return f
 
 
-def contents(channels):
+def contents(channels, mems=1):
     def f(d, dw, unal, ext="out"):
         """What is wrong with each `done` and with the memory at the end, by the jobs and the first memory in folder ``d``."""
         strb, bad = dw // 8, []
-        mem = bytearray(b"".join(w.to_bytes(strb, "little") for w in items(d / "mem.mem.in")))
+        mem = bytearray(b"".join(w.to_bytes(strb, "little") for m in memories(mems) for w in items(d / f"{m}.in")))
+        END = mems * MEM
         for ch in range(channels):
             want = []
             for v in items(d / f"job{ch}.in"):
                 src, dst, size, tag = split(v, JOB)
                 if not unal:
                     src, dst = src - src % strb, dst - dst % strb       # an aligned engine does not look at these bits
-                data = [mem[a] if a < MEM else None for a in ((src + i) % (1 << AW) for i in range(size))]
+                data = [mem[a] if a < END else None for a in ((src + i) % (1 << AW) for i in range(size))]
                 missed = False
                 for i, x in enumerate(data):
                     a = (dst + i) % (1 << AW)
-                    if a < MEM:
+                    if a < END:
                         mem[a] = x or 0
                     else:
                         missed = True
@@ -66,9 +102,9 @@ def contents(channels):
                 i = next((i for i, (a, b) in enumerate(zip(want, got)) if a != b), min(len(want), len(got)))
                 show = lambda x: " ".join(f"{f:x}" for f in x[i]) if i < len(x) else "nothing"
                 bad.append(f"done{ch}: item {i} of {len(want)} is {show(got)}, not {show(want)}")
-        if not (d / f"mem.mem.{ext}").exists():
+        if not all((d / f"{m}.{ext}").exists() for m in memories(mems)):
             return bad + ["memory: the program stopped before the end and wrote none"]
-        end = b"".join(w.to_bytes(strb, "little") for w in items(d / f"mem.mem.{ext}"))
+        end = b"".join(w.to_bytes(strb, "little") for m in memories(mems) for w in items(d / f"{m}.{ext}"))
         if mem != end:
             wrong = [i for i, (a, b) in enumerate(zip(mem, end)) if a != b]
             bad.append(f"memory: {len(wrong)} bytes of {len(mem)} differ ({len(end)} there)" + (f", the first at {wrong[0]:x} is {end[wrong[0]]:x}, not {mem[wrong[0]]:x}" if wrong else ""))
@@ -112,14 +148,28 @@ SHARED_MUTANTS = {
     "memory-write-channel": ("ram.sv", r"wr_ch   <= qw\.ch;", "wr_ch   <= qw.aw.len == 5 ? CHW'(0) : qw.ch;"),
 }
 
+# With several memories, for `--pform` too: bugs in the splitters, and in what tells one memory from another. The rest is caught with one memory.
+# An address in no memory that goes to another one than memory 0 is no bug here (each answers DECERR); `split.py` shows it.
+WAITS = r"\(at == idx_t'\(k\) \|\| none\) && "
+SPLIT_MUTANTS = {
+    "memory-base": ("ram.sv", r"\(qr\.ar\.addr >> MEM_AW\) != BASE", "(qr.ar.addr >> MEM_AW) != 0"),
+    "memory-base-store": ("ram.sv", r"\(qw\.aw\.addr >> MEM_AW\) != BASE", "(qw.aw.addr >> MEM_AW) != 0"),
+    "split-read-no-wait": ("rd_split.sv", WAITS, ""),
+    "split-write-no-wait": ("wr_split.sv", WAITS, ""),
+    "split-read-place": ("rd_split.sv", r"< M \? idx_t'\(q\.addr >> MEM_AW\)", "< M - 1 ? idx_t'(q.addr >> MEM_AW)"),
+    "split-write-place": ("wr_split.sv", r"< M \? idx_t'\(q\.addr >> MEM_AW\)", "< M - 1 ? idx_t'(q.addr >> MEM_AW)"),
+    "wires-crossed": ("copy_sys.sv", r"\.i_r1\(r1\[k\]\)", ".i_r1(r1[N - 1 - k])"),
+}
+
 # `pform/` is the form that was asked for. The two pass-through blocks are always the G-form ones: the others are slots on pins,
 # made for a channel without a buffer on that side (as in `rd_eng_top`), and here every channel has both buffers.
-ENGINES.update({"copy" + (str(n) if n > 1 else ""): dict(
-    top="copy_sys", defines={f"CH{n}": 1}, stimulus=stimulus(n), contents=contents(n), mutants=MUTANTS, memories=["mem.mem"], channels=n,
-    pform_mutants=SHARED_MUTANTS if n > 1 else PFORM_MUTANTS,       # those of the control are caught with one channel
-    beats=[*(f"{c}{k}{e}" for k in range(n) for c, e in (("ch", ".data"), ("r[", "]"), ("w[", "]"), ("req_w[", "]"))), "mem_r", "mem_w"],
-    mixed=["mem_w"] if n > 1 else [],       # its beats have no number of the channel
+ENGINES.update({"copy" + (f"{n}m{m}" if m > 1 else str(n) if n > 1 else ""): dict(
+    top="copy_sys", defines={f"CH{n}": 1, f"MEM{m}": 1}, stimulus=stimulus(n, m), contents=contents(n, m), mutants=MUTANTS, memories=memories(m), channels=n,
+    pform_mutants=SPLIT_MUTANTS if m > 1 else SHARED_MUTANTS if n > 1 else PFORM_MUTANTS,       # those of the control are caught with one channel
+    beats=[*(f"{c}{k}{e}" for k in range(n) for c, e in (("ch", ".data"), ("r[", "]"), ("w[", "]"), ("req_w[", "]"))), *(f"{x}_{c}" for x in names(m) for c in "rw")],
+    mixed=[f"{x}_w" for x in names(m)] if n > 1 else [],       # its beats have no number of the channel
     files=["rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv",
            "pform/rd_addr.sv", "gform/rd_cmd_chan.sv", "pform/rd_data.sv", "pform/wr_eng.sv", "gform/wr_sts_chan.sv", "pform/wr_sts.sv",
            "pform/copy_start.sv", "pform/copy_done.sv", "system/rd_front.sv", "system/rd_engine.sv", "system/wr_engine.sv",
-           "system/copy_ctl.sv", "system/copy_channel.sv", "system/ar_arb.sv", "system/aw_arb.sv", "system/burst_hold.sv", "system/r_route.sv", "system/ram.sv", "system/copy_sys.sv"]) for n in (1, 2, 4, 8)})
+           "system/copy_ctl.sv", "system/copy_channel.sv", "system/ar_arb.sv", "system/aw_arb.sv", "system/burst_hold.sv", "system/r_route.sv", "system/ram.sv",
+           *(["system/rd_split.sv", "system/wr_split.sv"] if m > 1 else []), "system/copy_sys.sv"]) for m in (1, 2, 4) for n in (1, 2, 4, 8)})

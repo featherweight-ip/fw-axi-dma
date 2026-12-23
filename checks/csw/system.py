@@ -8,6 +8,7 @@ and a router with arrays of channels as ports (`rd_sys2_levels.sv`). `syswr-*`: 
 (`wr_sys2.sv`); its jobs, contents and planted bugs are in `syswr.py`, and the memory at the end is compared too.
 `copy-*`: one copy channel, jobs in and `done` out, with a memory that it reads and writes (`copy_sys.sv`, `syscopy.py`).
 `copy2-*`, `copy4-*`, `copy8-*`: 2, 4 and 8 of them that share the memory; so far only with `--pform`, where the G-form RTL is checked too.
+`copy1m2-*` to `copy8m4-*`: 1 to 8 channels and 2 or 4 memories, each channel copies between all of them; `--pform` only as well.
 It would not see a mistake that both sides share, because both come from the same source. So what leaves each channel in the first
 pass is also compared with what this file computes from the descriptors and the memory alone: the bytes that count, `keep`, `last`,
 the ID, `dest` and `user` of each beat, and the status. Not checked here: which channel the arbiter serves first (only that C and RTL agree).
@@ -23,9 +24,11 @@ comparison and the contents must show each (those of the arbiter's own state: on
 
 `--pform`: no C. The RTL with the P-form of every block that has one (engines, copy control; the arbiters and memories have one form only)
 against the RTL with the G-form: the items of each channel in their order, as with `--runs`, the memory at the end, and the contents.
-Not the clocks: the two forms take different ones. `--mutants` plants bugs in the P-form of the copy control (`copy-*` only)."""
+Not the clocks: the two forms take different ones. `--mutants` plants bugs in the P-form of the copy control (`copy-*`), in the blocks that
+the channels share (`copy4-*`), or in the splitters and memories (`copy4m4-*`)."""
 import argparse
 import random
+import re
 import shutil
 import sys
 import time
@@ -75,7 +78,7 @@ CONFIGS = [*(f"sys-{dw}{u}" for dw in (32, 64) for u in ("", "u")), "syslev-32",
 WRITE = ["syswr-32", "syswr-64u"]
 COPY = ["copy-32", "copy-32u", "copy-64", "copy-64u"]
 ALL = [*CONFIGS, *WRITE, *COPY]
-MANY = [f"copy{n}-{w}" for n in (2, 4, 8) for w in ("32", "32u", "64", "64u")]        # not in ALL: many builds, and only `--pform`
+MANY = [f"copy{n}-{w}" for n in (2, 4, 8, *(f"{n}m{m}" for n in (1, 2, 4, 8) for m in (2, 4))) for w in ("32", "32u", "64", "64u")]        # not in ALL: many builds, and only `--pform`
 
 # (file, pattern, replacement). None may read an item that is not there: the RTL shows random data then, and both sides would differ.
 MUTANTS = {
@@ -116,7 +119,7 @@ def wrong_in(x, name, ext="out"):
 RUN_MUTANTS = {
     "arbiter-new-last": ("C", r"(?s)const uint8_t o_last = s->last;(.*?)    \} while \(fired", r"\n#define o_last s->last\n\g<1>\n#undef o_last\n    } while (fired"),
 }
-SHARED = ("mem_ar", "mem_r", "mem_aw", "mem_b")        # channels with items of both engines; the number of the engine is on top
+SHARED = re.compile(r"mem\d?_(ar|r|aw|b)")        # channels with items of both engines; the number of the engine is on top
 
 
 def contents(d, dw, unal, ext="out"):
@@ -192,7 +195,7 @@ def difference(design, rtl, d, mixed=(), engines=2, ext="c", who="C"):
         count[ch.name] = len(a)
         if ch.name in mixed:
             continue
-        parts = [(f" of engine {e}", [x for x in a if x >> w == e], [x for x in b if x >> w == e]) for e in range(8)] if ch.name in SHARED else [("", a, b)]
+        parts = [(f" of engine {e}", [x for x in a if x >> w == e], [x for x in b if x >> w == e]) for e in range(8)] if SHARED.fullmatch(ch.name) else [("", a, b)]
         if not all(x for _, x, _ in parts[:engines]):
             bad.append(f"{ch.name}: no items at all: nothing was compared")
         for of, x, y in parts:
@@ -206,7 +209,7 @@ def difference(design, rtl, d, mixed=(), engines=2, ext="c", who="C"):
             bad.append(f"{m}: the {who} stopped before the end and wrote no memory")
         elif m in rtl and rtl[m] != items(end):
             bad.append(f"{m}: at the end the {who} holds something else than the RTL")
-    first = "mem_ar" if "mem_ar" in c else "mem_aw"
+    first = next(n for n in ("mem_ar", "mem0_ar", "mem_aw") if n in c)
     return bad, count, sum(x != y for x, y in zip(rtl[first], c[first]))
 
 
@@ -334,7 +337,7 @@ def main():
     if set(a.configs) - {*ALL, *MANY}:
         ap.error(f"configurations: {' '.join([*ALL, *MANY])}")
     if set(a.configs) & set(MANY) and not a.pform:
-        ap.error("several copy channels: only with --pform")
+        ap.error("several copy channels or memories: only with --pform")
     if a.runs and a.pform:
         ap.error("--runs or --pform, not both")
     if a.runs:
