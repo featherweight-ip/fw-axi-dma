@@ -173,10 +173,10 @@ def once(pattern, new, text, what):
 
 # ---- the C side
 
-HARNESS = """
+# What the programs of `gruns.py` have too: the files, and pins that stall.
+LOGS = """
 #include <stdio.h>
 #include <stdlib.h>
-#include "zsp_alloc.h"
 typedef unsigned __int128 u128;
 {channels}
 static struct {{ const void *chan; int leaves; FILE *f; u128 (*pack)(const void *); }} logs[{count}];
@@ -197,18 +197,21 @@ static int get_hex(FILE *f, u128 *v) {{
     if (!fgets(s, sizeof(s), f)) return 0;
     for (char *p = s; *p > ' '; p++) *v = *v << 4 | (u128)(*p <= '9' ? *p - '0' : *p - 'a' + 10);
     return 1; }}
-static zsp_frame_t *start(zsp_thread_t *th, zsp_task_func f) {{
-    zsp_frame_t *r = zsp_timebase_alloc_frame(th, 8, f); r->idx = 1; return r; }}
-/* A pin that lets the other threads go first: often a few times, seldom so long that every channel fills or empties. */
+/* A pin that lets the others go first: often a few times, seldom so long that every channel fills or empties. */
 static int stall;
 static int pause(int *left) {{
     if (*left) return --*left > 0;
     if (rand() % 100 < stall) *left = rand() % 50 ? 1 + rand() % 4 : 1 + rand() % 1000;
     return *left > 0; }}
-{ends}
 static FILE *file(const char *name, const char *ext, const char *mode) {{
     char s[200]; snprintf(s, sizeof(s), "%s.%s", name, ext);
     FILE *f = fopen(s, mode); if (!f) {{ perror(s); exit(2); }} return f; }}
+"""
+HARNESS = LOGS + """
+#include "zsp_alloc.h"
+static zsp_frame_t *start(zsp_thread_t *th, zsp_task_func f) {{
+    zsp_frame_t *r = zsp_timebase_alloc_frame(th, 8, f); r->idx = 1; return r; }}
+{ends}
 int main(int argc, char **argv) {{
     zsp_alloc_t al; zsp_timebase_t tb;
 {setup}
@@ -281,7 +284,7 @@ class Design:
 
     def generate(self, types, comps):
         self.prog = PformProgram(types)
-        beats = {self.ports[inst][p] for inst, comp in comps.items() for p in beat_ports(comp)}
+        self.beats = beats = {self.ports[inst][p] for inst, comp in comps.items() for p in beat_ports(comp)}
         self.ctype = {ch.name: self.prog.channel(ch.item_type, max(ch.capacity, self.room if ch.name in beats else 0)) for ch in self.channels}
         for inst, comp in comps.items():
             self.prog.process(f"eng_{inst}", comp, {p: self.ctype[n] for p, n in self.ports[inst].items()})
@@ -294,16 +297,28 @@ class Design:
     def width(self, ch):
         return self.ctype[ch.name].item.width
 
+    @staticmethod
+    def item(f, c, v):
+        """The C that packs or unpacks (``f``) the item ``v`` of a channel."""
+        return f(c.item, v) if c.item.struct else v
+
+    def log_setup(self, prefix):
+        return [f'    logs[{i}].chan = &{prefix}{c.name}; logs[{i}].leaves = {int(c.consumer.is_pins)}; logs[{i}].f = file("{c.name}", "c", "w"); logs[{i}].pack = pack_{c.name};'
+                for i, c in enumerate(self.channels)]
+
+    def packs(self):
+        t, ct = self.prog.types, self.ctype
+        return "\n".join(f"static u128 pack_{c.name}(const void *p) {{ const {t.store(ct[c.name].item)} *v = p; "
+                         f"return {self.item(t.pack, ct[c.name], '*v')}; }}" for c in self.channels)
+
     def c_text(self):
         t, ct = self.prog.types, self.ctype
-        conv = lambda f, c, v: f(c.item, v) if c.item.struct else v
         ends, threads = [], []
-        setup = [f'    logs[{i}].chan = &ch_{c.name}; logs[{i}].leaves = {int(c.consumer.is_pins)}; logs[{i}].f = file("{c.name}", "c", "w"); logs[{i}].pack = pack_{c.name};'
-                 for i, c in enumerate(self.channels)]
+        setup = self.log_setup("ch_")
         for ch in self.channels:
             c = ct[ch.name]
             if ch.producer.is_pins:
-                ends.append(FEED.format(n=ch.name, cap=c.capacity, c=c.c_name, unpack=conv(t.unpack, c, "v")))
+                ends.append(FEED.format(n=ch.name, cap=c.capacity, c=c.c_name, unpack=self.item(t.unpack, c, "v")))
                 setup.append(f'    in_{ch.name} = file("{ch.name}", "in", "r");')
                 threads.append(f"    zsp_timebase_thread_create(&tb, feed_{ch.name}, 0);")
             if ch.consumer.is_pins:
@@ -312,15 +327,13 @@ class Design:
         for inst, ports in self.ports.items():
             setup.append(f"    eng_{inst}_ports_t p_{inst} = {{" + ", ".join(f".{p} = &ch_{n}" for p, n in ports.items()) + "};")
             threads.append(f"    zsp_timebase_thread_create(&tb, eng_{inst}, 0, &p_{inst});")
-        packs = "\n".join(f"static u128 pack_{c.name}(const void *p) {{ const {t.store(ct[c.name].item)} *v = p; "
-                          f"return {conv(t.pack, ct[c.name], '*v')}; }}" for c in self.channels)
         finish = "\n".join(f'    if (ch_{c.name}.n) printf("left {c.name} %u\\n", ch_{c.name}.n);'
                            + (f'\n    if (fgetc(in_{c.name}) != EOF) printf("unread {c.name}\\n");' if c.producer.is_pins else "")
                            for c in self.channels)
         return ("static void on_push(const void *c, const void *item);\n#define ZSP_ON_PUSH on_push\n"
                 + self.prog.text() + HARNESS.format(
             channels="\n".join(f"static {ct[c.name].c_name} ch_{c.name};" for c in self.channels), count=len(self.channels),
-            packs=packs, ends="\n".join(ends), setup="\n".join(setup), threads="\n".join(threads), finish=finish))
+            packs=self.packs(), ends="\n".join(ends), setup="\n".join(setup), threads="\n".join(threads), finish=finish))
 
 
 GCC = ["gcc", "-O1", "-Wall", "-g", "-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-I", rt.include_dir()]
