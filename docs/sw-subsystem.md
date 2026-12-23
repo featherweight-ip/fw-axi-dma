@@ -24,24 +24,25 @@ simulation. Parts can be:
 
 What follows from this:
 
-- **Simulation defines the meaning.** A C model is a faster way to run an assembly, never the only way. So every part, `mem` included, must be
+- **Zuspec defines the meaning, and standard simulation must show it.** If the two disagree, one of them has a bug. A C model is a faster way to run an assembly, never the only way. So every part, `mem` included, must be
   SystemVerilog that runs in Verilator, and the C is checked against that.
 - **Not every configuration can do everything.** One with a behavioral part does not synthesize; one with hand-coded RTL does not become C by this path. The tools
   must refuse such a configuration and name the part.
 - **Versions of a part agree on ports, item types, channel capacity and results,** not on cycles. Each version is checked against the more detailed one.
 
-**This is two things, with one contract between them.**
+**This belongs to three things,** none of which prescribes a design flow:
 
 | | what it is | today |
 |---|---|---|
-| **Modeling framework** | plain SystemVerilog: the channel, the `mem` object, the P-form, G-form and behavioral styles, adapters to pins, and the rules for exchanging parts. Usable with a simulator alone | a class-based form is specified in `fw-hdl-spec`. The module form used here is not: `rv_if` lives in this repo, with separate definitions in the tests of several packages |
-| **Toolchain** | reads an assembly into Zuspec IR and answers questions about it: RTL, area and speed, hangs, address map, C model | the parts exist, several only as scripts in this repo that know this design's names |
+| **Zuspec** | the meaning: what a channel, an action, a choice, a claim and a protocol guarantee at each level, and how the levels relate | held in the IR's node types and the code that reads them. `zuspec-ir-core/docs` has no page that states it |
+| **On-ramps and off-ramps** | languages in and out: SystemVerilog modules, fw-hdl classes, Python, PSS; SystemVerilog, C and Python. Each language has its own library for the shared elements | several exist. In SystemVerilog the module form has no home: `rv_if` lives in this repo, with separate definitions in the tests of several packages |
+| **Tools on the IR** | lower, lift, compare, and answer questions: area and speed, hangs, address map | the parts exist, several only as scripts in this repo that know this design's names |
 
-The contract is the written meaning of the framework: what a channel, an action, a claim and an exchange of parts guarantee. The toolchain may rely on that and nothing
-else, and the framework must not depend on the toolchain.
+Every transform states which relation it keeps: same cycles, same items in order, or same memory and statuses at each "done" ([integration.md](integration.md)). That is
+what lets people combine steps into their own flows.
 
-The framework's home is `fw-hdl-spec`: the module form becomes a second form beside the classes, with one meaning of `get`/`put`. `rv_if` moves there after the
-step 4 review and before step 5. How this relates to earlier work: [prior-art.md](prior-art.md).
+The SystemVerilog library, `rv_if` included, goes to `fw-hdl-spec`, after the step 4 review and before step 5. The meaning of its elements goes to Zuspec, because the other
+languages share it. How this relates to earlier work: [prior-art.md](prior-art.md).
 
 ## What we had at the start
 
