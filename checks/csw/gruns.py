@@ -19,7 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import gform
-from pform import FILL, LOGS, ROOT, Design, arguments, build_rtl, compare, config, items, parse, report, run_c, run_rtl
+from pform import DUMP, FILL, LOGS, ROOT, Design, arguments, build_rtl, compare, config, items, parse, report, run_c, run_rtl
 from zuspec.be.sw.proc import GformProgram
 from zuspec.be.sw.proc.types import c_ident
 
@@ -114,11 +114,12 @@ class RunDesign(Design):
                 pins.append(DRAIN.format(n=n, c=c.c_name))
             finish.append(f'    if ({c.c_name}_items(&t.c_{n})) printf("left {ch.name} %u\\n", {c.c_name}_items(&t.c_{n}));')
         setup += [f'    FILL(t.m_{m}, "{m}.in");' for m in self.memories]
+        finish += [f'    DUMP(t.m_{m}, "{m}.c");' for m in self.memories]
         return ("static void on_push(const void *c, const void *item);\n#define ZSP_ON_PUSH on_push\n"
                 "#include <stdio.h>\n#include <stdlib.h>\n"
                 "#define ZSP_GFORM_CHECK(c, t) do { if (!(c)) { puts(t); exit(1); } } while (0)\n" + self.prog.text()
                 + LOGS.format(channels="", count=len(self.channels), packs=self.packs())
-                + FILL + MAIN.format(files="\n".join(files), setup="\n".join(setup), pins="\n".join(pins), finish="\n".join(finish)))
+                + FILL + DUMP + MAIN.format(files="\n".join(files), setup="\n".join(setup), pins="\n".join(pins), finish="\n".join(finish)))
 
 
 def prepare(name, a, sub):

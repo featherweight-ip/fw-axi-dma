@@ -1,10 +1,11 @@
 """Two read engines that share one memory (`model/system/rd_sys2.sv`), as C against its RTL, in every clock and by contents.
 
-    python checks/csw/system.py [sys-32 sys-32u sys-64 sys-64u syslev-32 syslev-64u] [--seed N ..] [--stall N] [--buf N] [--mutants] [--runs [--room N ..]]
+    python checks/csw/system.py [sys-32 sys-32u sys-64 sys-64u syslev-32 syslev-64u syswr-32 syswr-64u] [--seed N ..] [--stall N] [--buf N] [--mutants] [--runs [--room N ..]]
 
 The comparison in every clock is that of `gform.py`: one program with the C and the Verilated RTL, resets in the second pass.
 `syslev-*` is the same system with each engine in a module of its own that has another level inside, and an arbiter
-and a router with arrays of channels as ports (`rd_sys2_levels.sv`).
+and a router with arrays of channels as ports (`rd_sys2_levels.sv`). `syswr-*`: two write engines that store to one memory
+(`wr_sys2.sv`); its jobs, contents and planted bugs are in `syswr.py`, and the memory at the end is compared too.
 It would not see a mistake that both sides share, because both come from the same source. So what leaves each channel in the first
 pass is also compared with what this file computes from the descriptors and the memory alone: the bytes that count, `keep`, `last`,
 the ID, `dest` and `user` of each beat, and the status. Not checked here: which channel the arbiter serves first (only that C and RTL agree).
@@ -28,9 +29,10 @@ import gform
 import gruns
 import pform
 from gform import GDesign, build_rtl, prepare, run
-from pform import AW, ENGINES, config, items, pack, report, run_c, run_rtl, transfers
+import syswr
+from pform import AW, ENGINES, config, items, pack, report, run_c, run_rtl, split, transfers
+from syswr import MEM       # bytes, at address 0; outside there is nothing
 
-MEM = 1 << 16       # bytes, at address 0 (`MEM_AW` of ram_rd); outside there is nothing
 FIELDS = (AW, 20, 8, 8, 8, 1)       # rd_desc_t: addr, len, tag, id, dest, user
 
 
@@ -63,6 +65,7 @@ ENGINES["sys"] = dict(count=count, speed={"long": dict(big=(True, True)), "short
 ENGINES["syslev"] = {**ENGINES["sys"], "top": "rd_sys2_levels", "beats": ["r[0]", "r[1]", "axis0", "axis1", "mem_r"],
                      "files": [f.replace("_arb2", "_arb").replace("_route2", "_route") for f in ENGINES["sys"]["files"][:-1]] + ["system/rd_front.sv", "system/rd_engine.sv", "system/rd_sys2_levels.sv"]}
 CONFIGS = [*(f"sys-{dw}{u}" for dw in (32, 64) for u in ("", "u")), "syslev-32", "syslev-64u"]
+WRITE = ["syswr-32", "syswr-64u"]
 
 # (file, pattern, replacement). None may read an item that is not there: the RTL shows random data then, and both sides would differ.
 MUTANTS = {
@@ -82,9 +85,20 @@ ARRAYS = {
 }
 
 
-def planted_in(name, m):
-    """The bug ``m`` as (file, pattern, replacement) for this configuration."""
-    return (name.startswith("syslev") and ARRAYS.get(m)) or {**MUTANTS, **RUN_MUTANTS}[m]
+def planted(name, runs=False):
+    """The bugs for this configuration, as {name: (file, pattern, replacement)}; with ``runs`` those for `--runs` too."""
+    own = config(name)[0].get("mutants") or {**MUTANTS, **(ARRAYS if name.startswith("syslev") else {})}
+    return {**own, **(RUN_MUTANTS if runs else {})}
+
+
+def all_planted(a, runs=False):
+    return list(dict.fromkeys(m for name in a.configs for m in planted(name, runs)))
+
+
+def wrong_in(x, name, ext="out"):
+    """What is wrong with the results in folder ``x``, by the jobs alone."""
+    eng, dw, unal = config(name)
+    return eng.get("contents", contents)(x, dw, unal, ext)
 
 
 # For `--runs`: in the C, what an action sees of the action before it in the same clock.
@@ -92,15 +106,6 @@ RUN_MUTANTS = {
     "arbiter-new-last": ("C", r"(?s)const uint8_t o_last = s->last;(.*?)    \} while \(fired", r"\n#define o_last s->last\n\g<1>\n#undef o_last\n    } while (fired"),
 }
 SHARED = ("mem_ar", "mem_r", "mem_aw", "mem_b")        # channels with items of both engines; the number of the engine is on top
-
-
-def split(v, widths):
-    """The fields of a packed value, the top one first."""
-    out = []
-    for w in reversed(widths):
-        out.append(v & (1 << w) - 1)
-        v >>= w
-    return out[::-1]
 
 
 def contents(d, dw, unal, ext="out"):
@@ -135,7 +140,7 @@ def both(x, name, a, seed, edit=None, rtl_edit=None):
     """Runs one configuration in folder ``x``. Returns (complaints of the clocks, of the contents, counts)."""
     design = GDesign(name, edit, RV_BUF=a.buf)
     bad, count = run(x, build_rtl(name, design, a.buf, rtl_edit), design, seed, a.stall, edit)
-    return bad, [] if bad else contents(x, *config(name)[1:]), count
+    return bad, [] if bad else wrong_in(x, name), count
 
 
 def options(a, seed):
@@ -152,7 +157,9 @@ def plant(m, a, shared):
     """A planted bug, in the C or (``shared``) in both sides: (configuration, what was seen, whether that is what must see it)."""
     seed = a.seed[0]
     for name in a.configs:
-        edit = planted_in(name, m)
+        edit = planted(name).get(m)
+        if not edit:
+            continue
         x = prepare(name, options(a, seed), f"{m}-{'both' if shared else 'c'}")
         bad, wrong, _ = both(x, name, a, seed, edit, edit if shared else None)
         why = (bad or wrong or [None])[0]
@@ -181,7 +188,14 @@ def difference(design, rtl, d, mixed=()):
                 i = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
                 show = lambda s: f"{s[i]:x}" if i < len(s) else "nothing"
                 bad.append(f"{ch.name}: item {i}{of}: RTL {show(x)}, C {show(y)} ({len(x)} and {len(y)} items)")
-    return bad, count, sum(x != y for x, y in zip(rtl["mem_ar"], c["mem_ar"]))
+    for m in design.memories:
+        end = d / f"{m}.c"
+        if not end.exists():
+            bad.append(f"{m}: the C stopped before the end and wrote no memory")
+        elif m in rtl and rtl[m] != items(end):
+            bad.append(f"{m}: at the end the C holds something else than the RTL")
+    first = "mem_ar" if "mem_ar" in c else "mem_aw"
+    return bad, count, sum(x != y for x, y in zip(rtl[first], c[first]))
 
 
 def in_runs(name, a, seed, n, sub, rtl, edit=None):
@@ -189,8 +203,8 @@ def in_runs(name, a, seed, n, sub, rtl, edit=None):
     x = gruns.prepare(name, options(a, seed), sub)
     design = gruns.RunDesign(name, edit, room={b: n for b in config(name)[0]["beats"]})
     why = run_c(x, design, [], seed, a.stall, edit)
-    bad, count, moved = difference(design, rtl, x)
-    return why + bad, contents(x, *config(name)[1:], "c"), count, moved
+    bad, count, moved = difference(design, rtl, x, config(name)[0].get("mixed", ()))
+    return why + bad, wrong_in(x, name, "c"), count, moved
 
 
 def rtl_items(name, a, seed, fresh):
@@ -198,9 +212,10 @@ def rtl_items(name, a, seed, fresh):
     if fresh:
         x = gruns.prepare(name, options(a, seed), "rtl")
         bad = run_rtl(x, pform.build_rtl(name, design), seed, a.stall)
+        bad = [f"RTL: {b}" for b in bad or wrong_in(x, name, "rtl")]
     else:
         x, bad = gruns.OUT / f"{name}-s{seed}/rtl", []
-    return bad, {c.name: items(x / f"{c.name}.rtl") for c in design.channels}
+    return bad, {n: items(x / f"{n}.rtl") for n in [*(c.name for c in design.channels), *design.memories]}
 
 
 def check_runs(name, a, seed):
@@ -216,7 +231,9 @@ def check_runs(name, a, seed):
 def plant_runs(m, a):
     seed, seen = a.seed[0], []
     for name in a.configs:
-        edit = planted_in(name, m)
+        edit = planted(name, True).get(m)
+        if not edit:
+            continue
         _, rtl = rtl_items(name, a, seed, False)
         for n in a.room:
             diff, wrong, *_ = in_runs(name, a, seed, n, m, rtl, edit)
@@ -233,7 +250,7 @@ def main_runs(a):
     with ThreadPoolExecutor(a.j) as ex:
         list(ex.map(lambda c: pform.build_rtl(c, gruns.RunDesign(c, room={})), a.configs))
         failed = report([(f"{c} seed {s}", ex.submit(check_runs, c, a, s)) for c in a.configs for s in a.seed])
-        for m, f in [(m, ex.submit(plant_runs, m, a)) for m in ({**MUTANTS, **RUN_MUTANTS} if a.mutants else ())]:
+        for m, f in [(m, ex.submit(plant_runs, m, a)) for m in (all_planted(a, True) if a.mutants else ())]:
             print(f"planted {m}: {f.result()}")
             failed |= f.result().startswith("NOT")
     return failed
@@ -241,7 +258,7 @@ def main_runs(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("configs", nargs="*", default=CONFIGS)
+    ap.add_argument("configs", nargs="*", default=[*CONFIGS, *WRITE])
     ap.add_argument("--seed", type=int, nargs="+", default=[1, 2])
     ap.add_argument("--stall", type=int, default=30, help="how often a pin stalls, in percent")
     ap.add_argument("--buf", type=int, default=1, help="items in each buffer (RV_BUF)")
@@ -250,8 +267,8 @@ def main():
     ap.add_argument("--room", type=int, nargs="+", default=[0, 64], help="with --runs: items in the channels of the beats; 0: as in the RTL")
     ap.add_argument("-j", type=int, default=2)
     a = ap.parse_args()
-    if set(a.configs) - set(CONFIGS):
-        ap.error(f"configurations: {' '.join(CONFIGS)}")
+    if set(a.configs) - {*CONFIGS, *WRITE}:
+        ap.error(f"configurations: {' '.join([*CONFIGS, *WRITE])}")
     if a.runs:
         return main_runs(a)
     gform.OUT.mkdir(parents=True, exist_ok=True)
@@ -259,7 +276,7 @@ def main():
         # One build for each configuration first: two seeds must not build in the same folder.
         list(ex.map(lambda c: build_rtl(c, GDesign(c, RV_BUF=a.buf), a.buf), a.configs))
         failed = report([(f"{c} seed {s}", ex.submit(check, c, a, s)) for c in a.configs for s in a.seed])
-        planted = [(m, s, ex.submit(plant, m, a, s)) for m in (MUTANTS if a.mutants else ()) for s in (False, True)]
+        planted = [(m, s, ex.submit(plant, m, a, s)) for m in (all_planted(a) if a.mutants else ()) for s in (False, True)]
         for m, shared, f in planted:
             name, why, right = f.result()
             failed |= not right

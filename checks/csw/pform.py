@@ -47,6 +47,15 @@ def pack(*fields):
     return v
 
 
+def split(v, widths):
+    """The fields of a packed value, the top one first."""
+    out = []
+    for w in reversed(widths):
+        out.append(v & (1 << w) - 1)
+        v >>= w
+    return out[::-1]
+
+
 def transfers(rng, strb, unal, n, big):
     """Addresses and lengths, with those that are likely to go wrong made likely. ``big``: one of them is 590 KB."""
     edges = [k * strb + d for k in (1, 2, 15, 16, 17, 32) for d in (-1, 0, 1)]
@@ -72,12 +81,28 @@ def read_stimulus(rng, dw, unal, n=250, big=True):
     return {"desc": desc, "r": [pack((rng.getrandbits(dw), dw), (x, 2)) for x in resp]}
 
 
-def write_stimulus(rng, dw, unal, n=250, big=True, zero=.03):
+def write_bursts(addr, size, keep, strb, unal):
+    """Address and bytes of each burst of a write job, by the `keep` of the beats of its frame: none starts after the frame's last byte is out."""
+    off = addr % strb if unal else 0
+    need, beats = (size + strb - 1) // strb, len(keep)
+    addr, left, out, fin = addr - addr % strb + off, size, 0, False
+    while left and not fin:
+        o = addr % strb
+        burst = min(left, 16 * strb - o, 0x1000 - addr % 0x1000)
+        yield addr, burst
+        addr, left, out = addr + burst, left - burst, out + (burst + o - 1) // strb + 1
+        over = keep[out - 1] >> strb - off if out <= min(need, beats) else 0    # bytes for the next beat
+        fin = beats <= min(need, out) and not over
+
+
+def write_stimulus(rng, dw, unal, n=250, big=True, zero=.03, place=lambda addr, size: (addr, size)):
     """Descriptors, one AXIS frame for each, and exactly the B responses they need (one per burst). A frame ends with
-    the transfer, before it (the engine then stops after that burst) or after it (the engine drops the rest)."""
+    the transfer, before it (the engine then stops after that burst) or after it (the engine drops the rest).
+    ``place`` moves a transfer to where it may write."""
     strb, desc, axis, bursts = dw // 8, [], [], 0
     full = (1 << strb) - 1
     for i, (addr, size) in enumerate(transfers(rng, strb, unal, n, big)):
+        addr, size = place(addr, size)
         if rng.random() < zero:
             size = 0                                # no burst and no status; the frame is dropped
         desc.append(pack((addr, AW), (size, 20), (rng.getrandbits(8), 8)))
@@ -91,14 +116,7 @@ def write_stimulus(rng, dw, unal, n=250, big=True, zero=.03):
         ids = [rng.getrandbits(17) for _ in range(2)]
         for j, k in enumerate(keep):                # id, dest and user change in the frame: the last beat's count
             axis.append(pack((rng.getrandbits(dw), dw), (k, strb), (j == beats - 1, 1), (ids[j == beats - 1], 17)))
-        off = addr % strb if unal else 0
-        addr, left, out, fin = addr - addr % strb + off, size, 0, False
-        while left and not fin:
-            o = addr % strb
-            burst = min(left, 16 * strb - o, 0x1000 - addr % 0x1000)
-            addr, left, out, bursts = addr + burst, left - burst, out + (burst + o - 1) // strb + 1, bursts + 1
-            over = keep[out - 1] >> strb - off if out <= min(need, beats) else 0    # bytes for the next beat
-            fin = beats <= min(need, out) and not over
+        bursts += sum(1 for _ in write_bursts(addr, size, keep, strb, unal))
     return {"desc": desc, "axis": axis, "b": [0 if rng.random() < .9 else rng.randint(1, 3) for _ in range(bursts)]}
 
 
@@ -343,6 +361,11 @@ FILL = """/* words of up to 64 bits, in hex, one for each element */
         if (!f || fscanf(f, "%llx", &v) != 1) { puts("too few words in " name); exit(1); } (a)[i] = v; } \\
     fclose(f); } while (0)
 """
+# In C, after the run: what a memory holds, as FILL reads it.
+DUMP = """#define DUMP(a, name) do { FILE *f = fopen(name, "w"); if (!f) { perror(name); exit(2); } \\
+    for (size_t i = 0; i < sizeof(a) / sizeof((a)[0]); i++) fprintf(f, "%llx\\n", (unsigned long long)(a)[i]); \\
+    fclose(f); } while (0)
+"""
 GCC = ["gcc", "-O1", "-Wall", "-g", "-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-I", rt.include_dir()]
 
 
@@ -424,6 +447,7 @@ def build_rtl(name, design):
         body.append(f'  int f_{v}; initial f_{v} = $fopen("{n}.rtl", "w");\n'
                     f'  always @(posedge clk) if (dut.{n}.xfer) $fdisplay(f_{v}, "%h", dut.{n}.data);')
     body += [f'  initial $readmemh("{m}.in", dut.{m});' for m in eng.get("memories", ())]
+    finish += [f'      $writememh("{m}.rtl", dut.{m});' for m in eng.get("memories", ())]
     tb = TB.format(decl="\n".join(decl), top=eng["top"], pins="".join(pins), body="\n".join(body),
                    any=" || ".join(f"dut.{c.name}.xfer" for c in design.channels), finish="\n".join(finish))
     files = sources(eng, design.form)

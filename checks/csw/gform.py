@@ -27,7 +27,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from pform import AW, FILL, ROOT, Design, arguments, config, defines, once, parse, report, sources
+from pform import AW, DUMP, FILL, ROOT, Design, arguments, config, defines, items, once, parse, report, sources
 from zuspec.be.sw.proc import GformProgram
 from zuspec.be.sw.proc.types import c_ident
 
@@ -77,6 +77,7 @@ extern "C" {
 #endif
 void model_look(look_t *l);
 int model_clock(int rst, const unsigned char *valid, const u128 *data, const unsigned char *ready);
+void model_dump(int end);       /* for a design with memories: writes them to files */
 #ifdef __cplusplus
 }
 #endif
@@ -98,7 +99,7 @@ int model_clock(int rst, const unsigned char *valid, const u128 *data, const uns
     more = eng_edge(&t);
     return 1;
 }}
-"""
+{dump}"""
 
 MAIN = """
 #include <cstdio>
@@ -174,9 +175,9 @@ int main(int argc, char **argv) {{
                 if (r[k].has) {{ printf("clock %ld: %s: an item left\\n", n, names[k]); return 1; }}
                 if (!items[k] || !full[k]) {{ printf("%s: %ld items, full in %ld clocks: nothing was compared\\n", names[k], items[k], full[k]); return 1; }}
                 if (in[k]) {{ rewind(f[k]); end[k] = false; }} }}
-            first = n; idle = 0; }}
+            first = n; idle = 0;{dump} }}
         if (first && n > first + 40000) break;
-    }}
+    }}{dump_end}
     for (int k = 0; k < N; k++) fprintf(stderr, "%ld %s, ", items[k], names[k]);
     fprintf(stderr, "%ld clocks, %ld of them asleep, %d resets", n, slept, resets);
     return resets < 20; }}
@@ -213,8 +214,10 @@ class GDesign(Design):
                             f"    if (l[{k}].valid) l[{k}].data = {value(f'{x}.q[{x}.mv % {size}]')};")
         return ('#include <stdio.h>\n#include <stdlib.h>\n#include "look.h"\n#define ZSP_GFORM_CHECK(c, t) '
                 "do { if (!(c)) { puts(t); exit(1); } } while (0)\n" + self.prog.text()
-                + FILL + MODEL.format(look="\n".join(look), pins="\n".join(pins),
-                               fill="".join(f' FILL(t.m_{m}, "{m}.in");' for m in self.memories)))
+                + FILL + (DUMP if self.memories else "") + MODEL.format(look="\n".join(look), pins="\n".join(pins),
+                               fill="".join(f' FILL(t.m_{m}, "{m}.in");' for m in self.memories),
+                               dump="void model_dump(int end) {" + "".join(f' if (end) DUMP(t.m_{m}, "{m}.c2"); else DUMP(t.m_{m}, "{m}.c");'
+                                                                          for m in self.memories) + " }\n" if self.memories else ""))
 
 
 def build_rtl(name, design, buf, edit=None):
@@ -239,10 +242,14 @@ def build_rtl(name, design, buf, edit=None):
         if pins[0]:
             drive.append(f"        put(d.d_{k}, data[{k}]);")
         show.append(f"        r[{k}] = {{int(d.room >> {k} & 1), int(d.has >> {k} & 1), int(d.valid >> {k} & 1), int(d.ready >> {k} & 1), get(d.item_{k}), get(d.data_{k})}};")
-    tb = (f"module tb(input bit clk, rst, input bit [{n - 1}:0] p_valid, p_ready, output bit [{n - 1}:0] room, has, valid, ready,\n  "
+    mems = design.memories
+    tb = (f"module tb(input bit clk, rst, {'input int dump, ' if mems else ''}input bit [{n - 1}:0] p_valid, p_ready, output bit [{n - 1}:0] room, has, valid, ready,\n  "
           + ",\n  ".join(decl) + f");\n  {eng['top']} dut (.clk(clk), .rst(rst){conn});\n" + "\n".join(body)
-          + "".join(f'\n  initial $readmemh("{m}.in", dut.{m});' for m in design.memories) + "\nendmodule\n")
-    main = MAIN.format(n=n, names=", ".join(f'"{c.name}"' for c in chans), ins=", ".join(str(int(c.producer.is_pins)) for c in chans),
+          + "".join(f'\n  initial $readmemh("{m}.in", dut.{m});' for m in mems)
+          + "".join(f'\n  always @(dump) if (dump == 1) $writememh("{m}.out", dut.{m}); else if (dump == 2) $writememh("{m}.out2", dut.{m});' for m in mems)
+          + "\nendmodule\n")
+    dump = [f" d.dump = {e + 1}; d.eval(); model_dump({e});" if mems else "" for e in (0, 1)]
+    main = MAIN.format(n=n, dump=dump[0], dump_end=dump[1], names=", ".join(f'"{c.name}"' for c in chans), ins=", ".join(str(int(c.producer.is_pins)) for c in chans),
                        outs=", ".join(str(int(c.consumer.is_pins)) for c in chans), drive="\n".join(drive), show="\n".join(show))
     files = sources(eng, "gform")
     text = {f: once(edit[1], edit[2], f.read_text(), f.name) if edit and edit[0] == f.name else f.read_text() for f in files}
@@ -285,6 +292,12 @@ def run(d, rtl, design, seed, stall, edit=None):
         return ["the program does not end"], {}
     if r.returncode or r.stdout:
         return (r.stdout.splitlines() or [f"stops with {r.returncode}: {r.stderr[:300]}"]), {}
+    for m in design.memories:                   # at the end of the first pass and of the second
+        for end in ("", "2"):
+            a, b = items(d / f"{m}.out{end}"), items(d / f"{m}.c{end}")
+            if a != b:
+                i = next((i for i, (p, q) in enumerate(zip(a, b)) if p != q), min(len(a), len(b)))
+                return [f"clocks of pass {end or 1}: {m}: word {i:x}: RTL {a[i] if i < len(a) else 0:x}, C {b[i] if i < len(b) else 0:x} ({len(a)} and {len(b)} words)"], {}
     return [], {k: n for n, k in re.findall(r"(\d+) ([^,]+)", r.stderr)}
 
 
