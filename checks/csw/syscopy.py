@@ -174,6 +174,14 @@ SPLIT_MUTANTS = {
     "wires-crossed": ("copy_sys.sv", r"\.i_r1\(r1\[k\]\)", ".i_r1(r1[N - 1 - k])"),
 }
 
+# For `--orig`: bugs in the adapters around the original engines.
+ORIG_MUTANTS = {
+    "orig-read-beat": ("rd_engine.sv", r"if \(r\.has && r_ready\)", "if (r.has)"),
+    "orig-read-error": ("rd_engine.sv", r"<= c_sts;", "<= '{tag: c_sts.tag, error: 4'd0};"),
+    "orig-write-beat": ("wr_engine.sv", r"if \(w_valid && w\.room\)", "if (w_valid)"),
+    "orig-write-status": ("wr_engine.sv", r"ends\[got\[LOG2-1:0\]\]", "ends[0]"),
+}
+
 # `pform/` is the form that was asked for. The two pass-through blocks are always the G-form ones: the others are slots on pins,
 # made for a channel without a buffer on that side (as in `rd_eng_top`), and here every channel has both buffers.
 ENGINES.update({"copy" + (f"{n}m{m}" if m > 1 else str(n) if n > 1 else ""): dict(
@@ -181,6 +189,7 @@ ENGINES.update({"copy" + (f"{n}m{m}" if m > 1 else str(n) if n > 1 else ""): dic
     speed={"long": dict(n=128 // n, sizes=(HALF // n // 2, HALF // n)), "short": dict(n=4000 // n, sizes=(1, 700))},      # for `speed.py`
     mutants={**(SHARED_MUTANTS if n > 1 else {}), **(SPLIT_MUTANTS if m > 1 else {})} or MUTANTS,
     pform_mutants=SPLIT_MUTANTS if m > 1 else SHARED_MUTANTS if n > 1 else PFORM_MUTANTS,       # those of the control are caught with one channel
+    orig_mutants=ORIG_MUTANTS,
     beats=[*(f"{c}{k}{e}" for k in range(n) for c, e in (("ch", ".data"), ("r[", "]"), ("w[", "]"), ("req_w[", "]"))), *(f"{x}_{c}" for x in names(m) for c in "rw")],
     mixed=[f"{x}_w" for x in names(m)] if n > 1 else [],       # its beats have no number of the channel
     files=["rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv",

@@ -44,6 +44,9 @@ channel copies between all of them, also across the border of two memories and t
 items of each channel, the memory and the contents must be the same, the clocks need not. Arbiters, memories and the two pass-through
 blocks (`rd_cmd_chan`, `wr_sts_chan`) are G-form in both: the P-form pass-through blocks are slots on pins and do not fit between channels
 with buffers. A build in which a signal has two drivers is refused.
+`--orig` is the same comparison with the engines of verilog-axi, unchanged, in the place of ours, for the `copy*` systems. `model/orig/` has the
+adapters from their pins to our channels. The channels inside our engines are left out, and bytes of a write beat that are not stored do not
+count: ours has 0 there, the original does not.
 
 ```
 python checks/csw/system.py                       # 32 and 64 bits, aligned and `u`, two seeds; 15 s
@@ -51,6 +54,7 @@ python checks/csw/system.py syslev-32 syslev-64u  # the same system made of leve
 python checks/csw/system.py syswr-32 syswr-64u --seed 1 --mutants   # two write engines; also with `--runs`
 python checks/csw/system.py copy-32 copy-64u --seed 1 --mutants    # one copy channel; also with `--runs`
 python checks/csw/system.py copy-32 copy-64u --seed 1 --pform --mutants   # P-form RTL against G-form RTL; 1 min when it must build
+python checks/csw/system.py copy-32 copy-64u --seed 1 --orig --mutants   # the original's engines in the copy channel; 4 planted bugs; also copy8m4-64u
 python checks/csw/system.py copy2-32 copy4-64u copy8-32u --seed 1 --pform   # 2, 4 and 8 copy channels on one memory; RTL only
 python checks/csw/system.py copy8m4-64u --seed 1 --runs   # 8 copy channels, 4 memories, the C that does many clocks in one call: 1 min, nearly all of it gcc
 python checks/csw/system.py copy2m2-32 --seed 1 --runs --mutants   # 16 planted bugs; 80 s

@@ -27,6 +27,10 @@ against the RTL with the G-form: the items of each channel in their order, as wi
 Not the clocks: the two forms take different ones. `--mutants` plants bugs in the P-form of the copy control (`copy-*`), in the blocks that
 the channels share (`copy4-*`), or in the splitters and memories (`copy4m4-*`).
 
+`--orig`: as `--pform`, but with the original's engines (verilog-axi) in the place of ours (`model/orig/`), for the copy systems. The rest is
+G-form in both. The channels inside our engines are left out, and bytes of a write beat that are not stored do not count. `--mutants` plants
+bugs in the adapters around those engines.
+
 `--runs --pform`: the C of `--runs`, but with the P-form of those blocks, in one program with the G-form arbiters, against the G-form RTL
 as with `--runs`. Every loop over beats must go many beats at a time when its channels have room. `--mutants` plants the bugs of both options,
 and in the generated C those of a process that stops and goes on: waits, its place, what wakes it, what a run keeps."""
@@ -140,6 +144,9 @@ FULL_MUTANTS = {
     "place-not-kept": ("C", r"l->at = \d+; (/\* w\.put)", r"\g<1>"),
     "not-woken-by-places": ("C", r"(awake_ch0_rd_data \|\|.*?)\(t->c_ch0_data\.news & 2\)", r"\g<1>0"),
 }
+INSIDE = re.compile(r"\.(rd|wr)\.")         # channels inside an engine
+WHO = {"pform": "P-form", "orig": "original"}
+BEATS = re.compile(r"(req_|mem\d?_)?w\d?(\[\d\])?")     # those with write beats, wr_w_t
 SHARED = re.compile(r"mem\d?_(ar|r|aw|b)")        # channels with items of both engines; the number of the engine is on top
 
 
@@ -205,14 +212,23 @@ def plant(m, a, shared):
     return name, None, False
 
 
-def difference(design, rtl, d, mixed=(), engines=2, ext="c", who="C"):
+def stored(x, dw):
+    """A write beat (wr_w_t: data, strb, last) with 0 in the bytes that are not stored."""
+    data, strb, last = split(x, (dw, dw // 8, 1))
+    return pack((data & sum(0xff << 8 * i for i in range(dw // 8) if strb >> i & 1), dw), (strb, dw // 8), (last, 1))
+
+
+def difference(design, rtl, d, mixed=(), engines=2, ext="c", who="C", dw=0):
     """What each channel shows of the first difference, the counts, and the items of `mem_ar` at another place.
     ``ext`` and ``who``: the files in ``d`` with the other side's items, and its name.
+    With ``dw`` the bytes of a write beat that are not to be stored do not count: ours has 0 there, the original does not.
     Channels in ``mixed`` carry items of several sources without a number: they are only counted."""
     bad, count = [], {}
     c = {ch.name: items(d / f"{ch.name}.{ext}") for ch in design.channels}
     for ch in design.channels:
         a, b, w = rtl[ch.name], c[ch.name], design.width(ch) - 3
+        if dw and BEATS.fullmatch(ch.name):
+            a, b = ([stored(x, dw) for x in s] for s in (a, b))
         count[ch.name] = len(a)
         if ch.name in mixed:
             continue
@@ -302,31 +318,39 @@ def main_runs(a):
     return failed
 
 
+def in_form(name, form):
+    """The channels are those of the G-form: outside the blocks both have the same. Those inside our engines the original does not have."""
+    design = gruns.RunDesign(name, room={})
+    design.form = form
+    if form == "orig":
+        design.channels = [c for c in design.channels if not INSIDE.search(c.name)]
+    return design
+
+
 def in_pform(name, a, seed, sub, rtl, edit=None):
-    """The P-form RTL: (its complaints and differences from the G-form RTL, what is wrong with the contents, counts)."""
+    """The P-form RTL, or that with the original's engines: (its complaints and differences from the G-form RTL, what is wrong with the contents, counts)."""
     x = gruns.prepare(name, options(a, seed), sub)
-    design = gruns.RunDesign(name, room={})         # the channels of the G-form: outside the blocks both have the same
-    design.form = "pform"
+    design = in_form(name, a.form)
     why = run_rtl(x, pform.build_rtl(name, design, edit), seed, a.stall)
-    eng = config(name)[0]
-    bad, count, _ = difference(design, rtl, x, eng.get("mixed", ()), eng.get("channels", 2), "rtl", "P-form")
+    eng, dw, _ = config(name)
+    bad, count, _ = difference(design, rtl, x, eng.get("mixed", ()), eng.get("channels", 2), "rtl", WHO[a.form], dw if a.form == "orig" else 0)
     return why + bad, wrong_in(x, name, "rtl"), count
 
 
 def check_pform(name, a, seed):
     t0 = time.time()
     bad, rtl = rtl_items(name, a, seed, True)
-    diff, wrong, count = in_pform(name, a, seed, "pform", rtl)
-    return bad + [f"P-form: {x}" for x in diff + wrong], count, {}, time.time() - t0
+    diff, wrong, count = in_pform(name, a, seed, a.form, rtl)
+    return bad + [f"{WHO[a.form]}: {x}" for x in diff + wrong], count, {}, time.time() - t0
 
 
 def plant_pform(m, a):
     seed, seen = a.seed[0], []
     for name in a.configs:
-        edit = config(name)[0].get("pform_mutants", {}).get(m)
+        edit = config(name)[0].get(f"{a.form}_mutants", {}).get(m)
         if edit:
             _, rtl = rtl_items(name, a, seed, False)
-            diff, wrong, _ = in_pform(name, a, seed, f"pform-{m}", rtl, edit)
+            diff, wrong, _ = in_pform(name, a, seed, f"{a.form}-{m}", rtl, edit)
             if diff and wrong:
                 return f"caught in {name}: {diff[0].strip()[:110]}; {wrong[0][:80]}"
             seen += diff[:1] + wrong[:1]
@@ -336,17 +360,15 @@ def plant_pform(m, a):
 def main_pform(a):
     for d in (gruns.OUT, pform.OUT):
         d.mkdir(parents=True, exist_ok=True)
-    forms = [(c, form) for c in a.configs for form in ("gform", "pform")]
+    forms = [(c, form) for c in a.configs for form in ("gform", a.form)]
 
     def build(c, form):
-        design = gruns.RunDesign(c, room={})
-        design.form = form
-        pform.build_rtl(c, design)
+        pform.build_rtl(c, in_form(c, form))
 
     with ThreadPoolExecutor(a.j) as ex:
         list(ex.map(lambda x: build(*x), forms))
-        failed = report([(f"{c} P-form seed {s}", ex.submit(check_pform, c, a, s)) for c in a.configs for s in a.seed])
-        bugs = dict.fromkeys(m for c in a.configs for m in config(c)[0].get("pform_mutants", ())) if a.mutants else ()
+        failed = report([(f"{c} {WHO[a.form]} seed {s}", ex.submit(check_pform, c, a, s)) for c in a.configs for s in a.seed])
+        bugs = dict.fromkeys(m for c in a.configs for m in config(c)[0].get(f"{a.form}_mutants", ())) if a.mutants else ()
         for m, f in [(m, ex.submit(plant_pform, m, a)) for m in bugs]:
             print(f"planted {m}: {f.result()}")
             failed |= f.result().startswith("NOT")
@@ -362,14 +384,18 @@ def main():
     ap.add_argument("--mutants", action="store_true")
     ap.add_argument("--runs", action="store_true", help="the C that does many clocks in one call")
     ap.add_argument("--pform", action="store_true", help="the P-form RTL against the G-form RTL; with --runs the C of the P-form instead")
+    ap.add_argument("--orig", action="store_true", help="the RTL with the original's engines (verilog-axi) against that with ours, copy systems only")
     ap.add_argument("--room", type=int, nargs="+", default=[0, 64], help="with --runs: items in the channels of the beats; 0: as in the RTL")
     ap.add_argument("-j", type=int, default=2)
     a = ap.parse_args()
     if set(a.configs) - {*ALL, *MANY}:
         ap.error(f"configurations: {' '.join([*ALL, *MANY])}")
+    if a.orig and (a.runs or a.pform or set(a.configs) - {*COPY, *MANY}):
+        ap.error("--orig: RTL only, for the copy systems, without --runs and --pform")
     if a.runs:
         return main_runs(a)
-    if a.pform:
+    a.form = "orig" if a.orig else "pform"
+    if a.pform or a.orig:
         return main_pform(a)
     gform.OUT.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(a.j) as ex:

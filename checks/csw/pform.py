@@ -260,6 +260,12 @@ DRAIN = """static zsp_frame_t *drain_{n}(zsp_timebase_t *tb, zsp_thread_t *th, i
 
 
 def sources(eng, form):
+    """The files of an engine in one form. "orig", for the copy systems: the G-form, with the original's engines (verilog-axi) in the place of ours."""
+    if form == "orig":
+        ours = ("rd_addr", "rd_cmd_chan", "rd_data", "wr_eng", "wr_sts_chan", "wr_sts", "rd_front")
+        files = [f for f in sources(eng, "gform") if f.stem not in ours]
+        return [ROOT / f"packages/verilog-axi/rtl/axi_dma_{e}.v" for e in ("rd", "wr")] + \
+               [ROOT / "model/orig" / f.name if f.stem in ("rd_engine", "wr_engine") else f for f in files]
     return [ROOT / "model" / f.replace("pform/", form + "/") for f in eng["files"]]
 
 
