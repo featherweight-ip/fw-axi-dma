@@ -1,13 +1,14 @@
 # A DMA subsystem as a C software model: design for review
 
-**Status: accepted on 2026-12-23, all seven recommendations included. Nothing is implemented yet.** The decisions are [at the end](#decisions).
+**Status: accepted on 2026-12-23, all seven recommendations included. Steps 1 to 4 are built: both engines, in both forms, run as C
+([gains](#what-the-engines-gain-measured)). Steps 5 to 7 are not started, so everything about several channels, RAMs and arbiters is still an estimate.** The decisions are [at the end](#decisions).
 
 **Question.** Can the engine sources in this repo, in both forms (P-form processes and G-form guarded actions), also become a C model
 that is much faster than RTL simulation, and how large must the design be for that to show?
 
 **Proposal.** Build a multi-channel copy subsystem: 8 DMA channels, 4 RAMs and the interconnect between them. Sizing says a C model
-can be about 6 times faster than Verilator when it works beat by beat, and about 50 times when it works burst by burst. The C runtime
-is ready for this. The C code generator is not, and that is most of the work.
+can be about 6 times faster than Verilator when it works beat by beat, and about 50 times when it works burst by burst. Those are
+figures from a hand-written sketch of the whole subsystem. For single engines the generated C is now measured: 11 to 43 times.
 
 ## The frame: one design assembly, parts at any level
 
@@ -17,8 +18,8 @@ simulation. Parts can be:
 | part | synthesizes | becomes C | connects by |
 |---|---|---|---|
 | behavioral (accelerators, not-yet-designed blocks) | no | yes, planned | channels, and the shared `mem` object |
-| P-form | yes | yes, in progress | channels |
-| G-form | yes | yes, in progress | channels |
+| P-form | yes | yes, for both engines | channels |
+| G-form | yes | yes, for both engines | channels |
 | hand-coded RTL | yes | no | pins, so it needs an adapter to channels |
 
 What follows from this:
@@ -42,7 +43,9 @@ else, and the framework must not depend on the toolchain.
 The framework's home is `fw-hdl-spec`: the module form becomes a second form beside the classes, with one meaning of `get`/`put`. `rv_if` moves there after the
 step 4 review and before step 5. How this relates to earlier work: [prior-art.md](prior-art.md).
 
-## What we have
+## What we had at the start
+
+This was the state before step 1. Gaps 1 to 5 below are closed by the new path in `zuspec-be-sw`; the older paths there are unchanged.
 
 | part | state |
 |---|---|
@@ -138,22 +141,72 @@ loop, or a channel without room for four rounds, stays beat by beat, and `PformP
    the cycles with work in the engine, and never when it is idle.
 2. **Commit only what changed.** All actions of a cycle see the old state. Only a register that one action writes and a later one reads
    needs a copy; the generator finds these. In our engines two actions rarely fire together (100 times in the bench run, only in `rd_addr`).
-3. **Batch the self-repeating action.** `beat` makes up 94% of the firings in `wr_eng` and over 99% in `rd_data`. When it is certain to fire n times in a row, it
-   becomes a loop of n. It is certain if n items and n places are there, its counter allows n, and no other action can start in between.
-   `checks/hang/skeleton.py` already derives most of these facts, including which actions interfere.
+3. **Batch the self-repeating action (built).** `beat` makes up 94% of the firings in `wr_eng` and over 99% in `rd_data`. So a module does many clocks in one
+   call while its neighbours stand still, and an action that repeats alone gets its own small loop.
 
-Where fact 3 cannot be shown, that action stays beat by beat, and the generator says so. It never guesses.
+The design wanted to show first that an action fires n times in a row. What was built needs no such proof: the guards are asked again at every beat, against
+the items and places that are there, so a `tlast` or a counter ends the loop as it does in the RTL. The price is one test per guard and beat. Taking the tests
+of the other guards out by hand made no measurable difference. `GformProgram.cluster_runs` makes this version, `GformProgram.cluster` the cycle-exact one.
 
 ## Two timing levels from one source
 
-| level | promise | how it is checked | expected gain at 8 x 4 |
+| level | promise | how it is checked | expected gain at 8 x 4 | measured, one engine |
 |---|---|---|---|
-| **cycle** (G-form) | the same action in the same cycle as the RTL of the same source | a trace of every channel, cycle by cycle, against Verilator | about 5 times (estimate) |
-| **burst** (both forms) | the same items in the same order on every channel, same memory, same statuses; time is approximate | channel contents, memory and statuses against Verilator; time error is reported | 20 to 50 times |
+| **cycle** (G-form) | the same action in the same cycle as the RTL of the same source | a trace of every channel, cycle by cycle, against Verilator | about 5 times (estimate) | 8 to 11 times |
+| **burst** (both forms) | the same items in the same order on every channel, same memory, same statuses; time is approximate | channel contents, memory and statuses against Verilator; time error is to be reported (not built: the engine checks compare contents only) | 20 to 50 times (sketch) | 11 to 43 times |
 
 The cycle level is what makes the G-form lowering trustworthy: any mistake shows as a first differing cycle. The burst level then has a correct
 reference and removes only timing detail. With several channels, approximate time can change who wins an arbiter. So order is compared per
 channel, and jobs that run together must not write memory that another one uses.
+
+## What the engines gain, measured
+
+How many times faster the generated C is than the original `verilog-axi` engine in optimized Verilator, for the same input:
+
+| engine, data width | input | P-form, beat by beat | P-form, in runs | G-form, cycle-exact | G-form, in runs |
+|---|---|---|---|---|---|
+| read, 32 bits | long / short | 4.9 / 4.5 | 43 / 17 | 10 / 9 | 34 / 21 |
+| read, 64 bits | long / short | 5.0 / 4.6 | 32 / 14 | 11 / 9 | 32 / 19 |
+| write, 32 bits | long / short | 5.3 / 5.0 | 20 / 12 | 9 / 8 | 23 / 18 |
+| write, 64 bits | long / short | 5.2 / 4.6 | 18 / 11 | 8 / 8 | 17 / 15 |
+
+- **Conditions.** One engine alone, aligned data, no stalls, `RV_BUF` 2, room for 64 items in the beat channels of the runs, best of several copies of each
+  program, time of the bench taken off. "Long" is nearly all one 590 KB transfer, the best case; "short" is many small transfers. Judge by "short".
+  The columns in runs come from the same measurement as the original; the other two from a second one with the same settings.
+- **Every engine in runs is over the limit of 10 times,** but the P-form write engine with short transfers only just (11 and 12). **Without runs most are under
+  it:** the cycle-exact G-form gives 8 to 11 times and the P-form beat by beat about 5. Those two are for checking, not for speed.
+- **Against our own source** in Verilator the gain is higher for the P-form, whose RTL simulates 20 to 60% slower than the original, and about the same for the G-form.
+- **Where the time goes** (32 bits, G-form in runs): half of the read side is the data engine, 60% of the write side is `wr_eng`, nearly all in the body of the beat.
+  Most of the rest is the test program with its copies at the pins; queues and small modules are under 10% each. Short transfers cost more,
+  probably because each starts and ends its own run (not measured separately).
+- **Not measured:** speed with unaligned data, with stalls, and with more than one channel.
+
+To repeat: `python checks/csw/speed.py --buf 2`.
+
+### What is proved, what is only simulated, what is assumed
+
+- **Proved: nothing about the C.** No formal tool compares it with the RTL.
+- **Simulated, C against Verilator on the same source,** both engines, 32 and 64 bits, aligned and unaligned, random stalls, several seeds: cycle-exact G-form, every
+  channel in every clock (`checks/csw/gform.py`); P-form, plain and in runs, and G-form in runs, contents and order per channel (`checks/csw/pform.py`,
+  `checks/csw/gruns.py`). Each check also has to catch planted errors in the C. Expressions are compared with Verilator on random values.
+- **Assumed for runs: contents do not depend on time.** For the P-form this follows from the form: `get` and `put` wait, each channel has one producer and one consumer,
+  and nothing can ask whether a channel is empty. A G-form module can ask, so it holds only for modules written that way. Our engines pass; **an arbiter or a
+  module that counts clocks does not qualify,** and the generator does not detect this. Step 5 has arbiters, so it needs an answer.
+- **Runs can hide a hang.** They give the beat channels more room than the RTL has. A design that hangs for lack of room may finish in C, so hangs are judged
+  on the RTL (`checks/hang`) or with the cycle-exact C.
+- **Simulation starts after reset** in the version in runs; a reset in mid-operation is not modelled there.
+- **The original write engine is a reference for speed only.** It moves the same number of beats, but some contents differ from ours: it sets all strobes on a
+  beat with a partial `tkeep` in mid-frame, and reports another length for some transfers. This was not looked into.
+
+### What this design got wrong
+
+- **Batching does not need a proof.** The design expected to derive when an action is certain to repeat, and to give up elsewhere. Asking the guards at every beat works for every action,
+  and dropping the tests that a proof could have removed gave no measurable gain.
+- **Room matters more than expected.** The RTL's channels hold 1 or 2 items, too few for a run to pay off: a P-form run needs room for four rounds. The rule that capacity must stay the
+  same therefore holds for the cycle level, not for runs.
+- **The cycle level is faster than estimated:** 8 to 11 times for one engine, not 5.
+- **More was missing in the front end than listed:** signs of constants and casts, widths of named wires and functions of P-form modules were lost, and some loops were misread. These
+  are fixed or refused with the source line.
 
 ## A third level: transfers as claimed copies
 
@@ -283,7 +336,7 @@ source, a middle block and a checking sink, all in P-form, 32-bit beats, Verilat
   the original `rv_if`. Ports declared as plain `interface` solve that in slang, but Verilator stops with an internal error, and our front end accepts only `rv_if` ports.
 - **Both ends must use only what the abstract channel offers.** P-form ends need `get`/`put`. G-form ends need `has`/`room`/`load`/`pop` and a clock. An end wired to
   the pins, as in the shells and `rv_slot`, needs the detailed channel or an adapter.
-- **Capacity must stay the same,** or a design that hangs may stop hanging in the abstract model.
+- **Capacity must stay the same** (the runs of step 4 already break this, see [above](#what-is-proved-what-is-only-simulated-what-is-assumed)), or a design that hangs may stop hanging in the abstract model.
 
 ## Where the code goes
 
@@ -302,7 +355,7 @@ This path starts from Zuspec IR and does not touch any synthesis engine.
 | 1 | P-form read engine to C, beat by beat (done: `checks/csw/pform.py`, by simulation) | contents equal the RTL's, aligned and unaligned, 32 and 64 bits |
 | 2 | G-form read engine to C, cycle level (done, and the write engine too: `checks/csw/gform.py`, by simulation) | every channel equal in every cycle, with random stalls |
 | 3 | Both on the write engine (done: the same two checks, nothing in the generator is special to one engine) | the same checks; no change to the generator that is special to one engine |
-| 4 | Batching, both forms (contents checked by simulation: `checks/csw/pform.py`, `checks/csw/gruns.py`; speed: `checks/csw/speed.py`) | contents unchanged. **Stop and review if one engine gains less than 10 times over Verilator** (the sketch's one channel: 21), taking the best of several copies of the simulator |
+| 4 | Batching, both forms (done, lowest gain 11 times; contents checked by simulation: `checks/csw/pform.py`, `checks/csw/gruns.py`; speed: `checks/csw/speed.py`) | contents unchanged. **Stop and review if one engine gains less than 10 times over Verilator** (the sketch's one channel: 21), taking the best of several copies of the simulator |
 | 5 | The assembly: new blocks and the subsystem top, with separately named channels and selection by `config`; an adapter from AXI pins to channels, so that the `verilog-axi` DMA can take the place of our engines | same memory and statuses for 1, 2, 4 and 8 channels, in Verilator and in C; in Verilator also with the `verilog-axi` DMA in the same place |
 | 6 | Transfer level: shared `mem` object with range claims, an accelerator for the copy channel, chosen by `config` | same memory and statuses as burst level at every "done"; planted conflicts are all reported |
 | 7 | Measure | the table above with generated code. **Goal: 20 times at 8 x 4, burst level** |
@@ -311,10 +364,9 @@ Speed is always compared with an optimized Verilator build, both of the same sou
 
 ## Main risks
 
-- **Generated code may be much slower than the sketch,** through struct copies, wide values and small calls. Step 4 finds out before the interconnect is written.
-- **Batching may be provable for fewer actions than hoped.** `beat` in `wr_eng` can stop early on `tlast`, so its n depends on data. It may have to stop at the
-  first `tlast` in the waiting items.
-- **Cycle accuracy depends on `rv_if` details:** both ends hold a buffer, and items are seen a cycle later. The C channel must copy this exactly.
+- **Generated code may be much slower than the sketch,** through struct copies, wide values and small calls. Step 4 found 11 to 43 times for single engines, so this did not stop the work.
+- **Arbiters in runs.** Their results depend on time, so the present way of making runs is not shown to be right for them. They may have to stay cycle by cycle, which costs speed.
+- **Cycle accuracy depends on `rv_if` details:** both ends hold a buffer, and items are seen a cycle later. The C channel copies this, and the comparison in every cycle passes.
 - **A Verilator model of our own interconnect may be faster than `verilog-axi`'s crossbar,** which would reduce the gain. Step 5 shows it.
 
 ## Decisions
