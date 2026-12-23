@@ -101,3 +101,37 @@ Declared, all about the environment: AXI's dependency rules (`axi_depends.yaml`)
 - Two-level transactions only (items in a transaction). A module must have a channel that opens or closes each one.
 - The AXI rules were written from memory; confirm them against IHI 0022.
 - Four mutants, all of one kind: an extra or moved wait. Other kinds of bug have not been tried.
+
+## Shared parts: several channels, arbiters, splitters, memories
+
+```
+python checks/hang/share.py [case ...]        # all 9 cases, two at a time, about 2 min; --list; --prove
+```
+
+The graph above takes one engine at a time. `share.py` asks the other question: can channels that share memories stop each
+other for good? It takes `model/system/copy_sys.sv` with all its shared parts, and puts `channel.sv` in the place of each copy channel: a
+stand-in that says what a channel may do and what it must do at the least. Yosys makes one netlist, and ABC searches it, for every choice of
+the channels in every clock, for a **stop**: a copy is open, no item moves on any link, and no channel is obliged to move.
+
+A group of channels that wait only for each other, while others go on, is such a stop too: the others may have no more
+jobs, and then nothing moves. A channel that waits for ever because others always go first is not looked for; the arbiters are round robin.
+
+| case (channels, memories) | result |
+|---|---|
+| 1 by 2 | no stop in 31 clocks |
+| 2 by 1 | no stop in 23 clocks |
+| 2 by 2 | no stop in 26 clocks |
+| 4 by 1 | no stop in 21 clocks |
+| 2 by 4 | no stop in 24 clocks |
+| `burst_hold` sends a request before the burst is whole, 2 by 1 and 2 by 2 | **stop** after 16 and 23 clocks |
+| a read goes to another memory without waiting for earlier data, 1 by 2 | **stop** after 20 clocks |
+| a write goes to another memory without waiting for earlier answers, 1 by 2 | **stop** after 34 clocks |
+
+- **Searched, not proved.** "No stop" holds for the first clocks after reset only, as many as 40 s allow. Two of the margins are thin: 2 by 2 is
+  searched 3 clocks past its planted stop, and 1 by 2 is not searched as far as the 34 clocks of the write bug. `--prove` (any number of clocks)
+  was tried on 2 by 1 and was undecided after 200 s.
+- **Not run:** 8 channels, and 4 channels with several memories.
+- **Smaller sizes:** bursts of 1 or 2 beats and not up to 16, `burst_hold` for 4 beats, counters of the splitters for 4 beats and 2 bursts, at
+  most 7 beats under way per channel. The text of the parts is changed only there (`SMALL`).
+- **Assumed:** that the engines do at least what `channel.sv` says they must. It was written from reading them, and no tool compares the two. Also
+  that `done` is always taken, and that every action of a shared part moves an item on some link (read from the source).
