@@ -7,7 +7,8 @@
 Variants: gform, pform (as written), lead (the G-form with the best option set found in fw-hdl-gpform),
 safe (lead without the one entry that can hang the write engine),
 small (safe with quick short reads, and without 17b: least area at the clock period of the hand-written engines; use this one),
-fast (small with 17b: a shorter period for more area).
+fast (small with 17b: a shorter period for more area),
+flag (small with 16c: "nothing left" of a counter kept as a register).
 lead-<entry> is lead without that entry, such as lead-wr_eng.aw=0s or lead-17a.
 safe+<port>=<depth> is safe with another buffer at that port, such as safe+rd_addr.cmd=1p.
 A lowered engine is kept and reused while its sources, options and the lowering tools are the same.
@@ -36,8 +37,9 @@ SAFE = {**LEAD, "run_port_depth": LEAD_DEPTH.replace(";wr_eng.aw=0s", "")}
 # short reads in a row need a command buffer that takes a new entry while the last one is still in use
 FAST = {**SAFE, "run_port_depth": SAFE["run_port_depth"] + ";rd_addr.cmd=1p"}
 SMALL = {**FAST, "run_q3_fix_on": FAST["run_q3_fix_on"].replace(",17b", "")}
+FLAG = {**SMALL, "run_q3_fix_on": SMALL["run_q3_fix_on"] + ",16c"}
 VARIANTS = {"gform": ("gform", {}), "pform": ("pform", {}), "lead": ("gform", LEAD), "safe": ("gform", SAFE),
-            "fast": ("gform", FAST), "small": ("gform", SMALL)}
+            "fast": ("gform", FAST), "small": ("gform", SMALL), "flag": ("gform", FLAG)}
 
 
 def options(side, opts):
