@@ -25,7 +25,11 @@ comparison and the contents must show each (those of the arbiter's own state: on
 `--pform`: no C. The RTL with the P-form of every block that has one (engines, copy control; the arbiters and memories have one form only)
 against the RTL with the G-form: the items of each channel in their order, as with `--runs`, the memory at the end, and the contents.
 Not the clocks: the two forms take different ones. `--mutants` plants bugs in the P-form of the copy control (`copy-*`), in the blocks that
-the channels share (`copy4-*`), or in the splitters and memories (`copy4m4-*`)."""
+the channels share (`copy4-*`), or in the splitters and memories (`copy4m4-*`).
+
+`--runs --pform`: the C of `--runs`, but with the P-form of those blocks, in one program with the G-form arbiters, against the G-form RTL
+as with `--runs`. Every loop over beats must go many beats at a time when its channels have room. `--mutants` plants the bugs of both options,
+and in the generated C those of a process that stops and goes on: waits, its place, what wakes it, what a run keeps."""
 import argparse
 import random
 import re
@@ -33,6 +37,7 @@ import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import gform
 import gruns
@@ -98,15 +103,16 @@ ARRAYS = {
 }
 
 
-def planted(name, runs=False):
-    """The bugs for this configuration, as {name: (file, pattern, replacement)}; with ``runs`` those for `--runs` too."""
+def planted(name, runs=False, pform=False):
+    """The bugs for this configuration, as {name: (file, pattern, replacement)}; with ``runs`` those for `--runs` too, with ``pform`` for the P-form."""
     own = config(name)[0].get("mutants") or {**MUTANTS, **(ARRAYS if name.startswith("syslev") else {})}
     one = config(name)[0].get("channels") == 1      # an arbiter with one input has nothing to choose: its `last` never changes
-    return {**own, **(RUN_MUTANTS if runs and not one else {})}
+    forms = {**config(name)[0].get("pform_mutants", {}), **(PROCESS_MUTANTS if one else FULL_MUTANTS if name.startswith("copy") else {})} if pform else {}
+    return {**own, **(RUN_MUTANTS if runs and not one else {}), **forms}
 
 
 def all_planted(a, runs=False):
-    return list(dict.fromkeys(m for name in a.configs for m in planted(name, runs)))
+    return list(dict.fromkeys(m for name in a.configs for m in planted(name, runs, a.pform)))
 
 
 def wrong_in(x, name, ext="out"):
@@ -118,6 +124,21 @@ def wrong_in(x, name, ext="out"):
 # For `--runs`: in the C, what an action sees of the action before it in the same clock.
 RUN_MUTANTS = {
     "arbiter-new-last": ("C", r"(?s)const uint8_t o_last = s->last;(.*?)    \} while \(fired", r"\n#define o_last s->last\n\g<1>\n#undef o_last\n    } while (fired"),
+}
+# For `--runs --pform`: in the C of the first P-form block that has the text (channel 0). "RUNS": where loops over beats are runs, so not with `--room 0`.
+PROCESS_MUTANTS = {
+    "get-no-wait": ("C", r"(case \d+:\s*)if \(!\w+_items\(c_b\)\) return 0;", r"\g<1>"),
+    "not-woken-by-items": ("C", r"\(t->c_b_0_\.news & 1\)", "0"),
+    "run-forgets-count": ("RUNS", r"l->out_left = v_out_left;", ""),
+    "run-forgets-error": ("RUNS", r"l->rresp = v_rresp;", ""),
+    "run-wrong-place": ("RUNS", r"q_axis\[\(i_axis \+ k_axis\) & m_axis\] =", "q_axis[(i_axis + k_axis) & (m_axis >> 1)] ="),
+    "run-too-long": ("RUNS", r"( k = \w+_places\(c_axis\));", r"\g<1> + 1;"),
+}
+# These show only where a put of a beat has to wait: not with one channel, whose memory takes every beat at once. Best with `copy4-32 --stall 60`.
+FULL_MUTANTS = {
+    "put-no-wait": ("C", r"(case \d+:\s*)if \(!\w+_places\(c_w\)\) return 0;", r"\g<1>"),
+    "place-not-kept": ("C", r"l->at = \d+; (/\* w\.put)", r"\g<1>"),
+    "not-woken-by-places": ("C", r"(awake_ch0_rd_data \|\|.*?)\(t->c_ch0_data\.news & 2\)", r"\g<1>0"),
 }
 SHARED = re.compile(r"mem\d?_(ar|r|aw|b)")        # channels with items of both engines; the number of the engine is on top
 
@@ -213,11 +234,19 @@ def difference(design, rtl, d, mixed=(), engines=2, ext="c", who="C"):
     return bad, count, sum(x != y for x, y in zip(rtl[first], c[first]))
 
 
+class PRunDesign(gruns.RunDesign):
+    """The same with the P-form of the blocks that have one."""
+    form = "pform"
+
+
 def in_runs(name, a, seed, n, sub, rtl, edit=None):
-    """The C in runs with room ``n``: (its complaints and differences, what is wrong with the contents, counts, items moved)."""
-    x = gruns.prepare(name, options(a, seed), sub)
-    design = gruns.RunDesign(name, edit, room={b: n for b in config(name)[0]["beats"]})
+    """The C in runs with room ``n``, with `--pform` of the P-form blocks: (its complaints and differences, what is wrong with the contents, counts, items moved)."""
+    x = gruns.prepare(name, options(a, seed), f"p-{sub}" if a.pform else sub)
+    design = (PRunDesign if a.pform else gruns.RunDesign)(name, edit, room={b: n for b in config(name)[0]["beats"]})
     why = run_c(x, design, [], seed, a.stall, edit)
+    if a.pform and n >= 4:      # otherwise equal results would say nothing about the loops over beats
+        why += [f"{x.process} line {x.loc.line}: the loop over beats goes one by one: {x.why}" for x in design.prog.loops
+                if Path(x.loc.file).name in ("rd_data.sv", "wr_eng.sv") and x.why]
     bad, count, moved = difference(design, rtl, x, config(name)[0].get("mixed", ()), config(name)[0].get("channels", 2))
     return why + bad, wrong_in(x, name, "c"), count, moved
 
@@ -246,14 +275,16 @@ def check_runs(name, a, seed):
 def plant_runs(m, a):
     seed, seen = a.seed[0], []
     for name in a.configs:
-        edit = planted(name, True).get(m)
+        edit = planted(name, True, a.pform).get(m)
         if not edit:
             continue
         _, rtl = rtl_items(name, a, seed, False)
         for n in a.room:
+            if edit[0] == "RUNS" and n < 4:
+                continue
             diff, wrong, *_ = in_runs(name, a, seed, n, m, rtl, edit)
-            if diff and wrong or (diff or wrong) and m in RUN_MUTANTS:
-                shutil.rmtree(gruns.OUT / f"{name}-s{seed}" / m)
+            if diff and wrong or (diff or wrong) and m in {**RUN_MUTANTS, **PROCESS_MUTANTS, **FULL_MUTANTS}:
+                shutil.rmtree(gruns.OUT / f"{name}-s{seed}" / (f"p-{m}" if a.pform else m))
                 return f"caught in {name} room {n}: {(diff or wrong)[0].strip()[:110]}" + (f"; {wrong[0][:80]}" if diff and wrong else "")
             seen += diff[:1] + wrong[:1]
     return "NOT CAUGHT" + (f" by both: {seen[0]}" if seen else "")
@@ -264,7 +295,7 @@ def main_runs(a):
     pform.OUT.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(a.j) as ex:
         list(ex.map(lambda c: pform.build_rtl(c, gruns.RunDesign(c, room={})), a.configs))
-        failed = report([(f"{c} seed {s}", ex.submit(check_runs, c, a, s)) for c in a.configs for s in a.seed])
+        failed = report([(f"{c}{' P-form' if a.pform else ''} seed {s}", ex.submit(check_runs, c, a, s)) for c in a.configs for s in a.seed])
         for m, f in [(m, ex.submit(plant_runs, m, a)) for m in (all_planted(a, True) if a.mutants else ())]:
             print(f"planted {m}: {f.result()}")
             failed |= f.result().startswith("NOT")
@@ -330,14 +361,12 @@ def main():
     ap.add_argument("--buf", type=int, default=1, help="items in each buffer (RV_BUF)")
     ap.add_argument("--mutants", action="store_true")
     ap.add_argument("--runs", action="store_true", help="the C that does many clocks in one call")
-    ap.add_argument("--pform", action="store_true", help="the P-form RTL against the G-form RTL; no C")
+    ap.add_argument("--pform", action="store_true", help="the P-form RTL against the G-form RTL; with --runs the C of the P-form instead")
     ap.add_argument("--room", type=int, nargs="+", default=[0, 64], help="with --runs: items in the channels of the beats; 0: as in the RTL")
     ap.add_argument("-j", type=int, default=2)
     a = ap.parse_args()
     if set(a.configs) - {*ALL, *MANY}:
         ap.error(f"configurations: {' '.join([*ALL, *MANY])}")
-    if a.runs and a.pform:
-        ap.error("--runs or --pform, not both")
     if a.runs:
         return main_runs(a)
     if a.pform:

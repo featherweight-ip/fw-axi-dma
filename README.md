@@ -25,6 +25,7 @@ ivpm update && direnv allow                  # dependencies and tools, as listed
 direnv exec . python bench/run.py            # baseline: original, G-form, P-form; 4 configurations x 3 seeds
 direnv exec . checks/hang/run.sh             # hang check: 13 cases against their expected verdicts, about 25 s
 python checks/csw/system.py copy8m4-64u --seed 1   # 8 copy channels, 4 memories: generated C against the RTL in every clock, about 25 s; also copy2-32, copy4m2-32, ..
+python checks/csw/system.py copy2m2-32 --seed 1 --runs --pform   # the same in fast C, here with the P-form engines (without --pform: G-form), about 8 s
 python checks/hang/share.py                   # can channels that share memories stop each other: a search of the first clocks, about 2 min; --prove: for any number of clocks
 direnv exec . python bench/run.py gform --mutant rd-pace --strict    # a planted bug the normal bench misses
 ```
