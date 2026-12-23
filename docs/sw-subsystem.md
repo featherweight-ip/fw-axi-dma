@@ -29,6 +29,16 @@ What follows from this:
   must refuse such a configuration and name the part.
 - **Versions of a part agree on ports, item types, channel capacity and results,** not on cycles. Each version is checked against the more detailed one.
 
+**This is two things, with one contract between them.**
+
+| | what it is | today |
+|---|---|---|
+| **Modeling framework** | plain SystemVerilog: the channel, the `mem` object, the P-form, G-form and behavioral styles, adapters to pins, and the rules for exchanging parts. Usable with a simulator alone | a class-based form is specified in `fw-hdl-spec`. The module form used here is not: `rv_if` lives in this repo, with separate definitions in the tests of several packages |
+| **Toolchain** | reads an assembly into Zuspec IR and answers questions about it: RTL, area and speed, hangs, address map, C model | the parts exist, several only as scripts in this repo that know this design's names |
+
+The contract is the written meaning of the framework: what a channel, an action, a claim and an exchange of parts guarantee. The toolchain may rely on that and nothing
+else, and the framework must not depend on the toolchain.
+
 ## What we have
 
 | part | state |
@@ -284,7 +294,7 @@ This path starts from Zuspec IR and does not touch any synthesis engine.
 | 2 | G-form read engine to C, cycle level | every channel equal in every cycle, with random stalls |
 | 3 | Both on the write engine | the same checks; no change to the generator that is special to one engine |
 | 4 | Batching, both forms | contents unchanged. **Stop and review if one engine gains less than 10 times over Verilator** (the sketch's one channel: 21), taking the best of several copies of the simulator |
-| 5 | New blocks and the subsystem, in Verilator and in C | same memory and statuses for 1, 2, 4 and 8 channels |
+| 5 | The assembly: new blocks and the subsystem top, with separately named channels and selection by `config`; an adapter from AXI pins to channels, so that the `verilog-axi` DMA can take the place of our engines | same memory and statuses for 1, 2, 4 and 8 channels, in Verilator and in C; in Verilator also with the `verilog-axi` DMA in the same place |
 | 6 | Transfer level: shared `mem` object with range claims, an accelerator for the copy channel, chosen by `config` | same memory and statuses as burst level at every "done"; planted conflicts are all reported |
 | 7 | Measure | the table above with generated code. **Goal: 20 times at 8 x 4, burst level** |
 
