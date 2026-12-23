@@ -1,5 +1,7 @@
 // Read-request arbiter, two channels to one memory, G-form on the library rv_if: round robin, one AR at a time.
 // Input k is channel FIRST + k; its number goes along as the ID. At most one action fires in a clock.
+// fw_choice: which input goes first depends on when requests arrive, and any order is right.
+(* fw_choice *)
 module ar_arb2 #(parameter int FIRST = 0) (
     input logic clk,
     input logic rst,
