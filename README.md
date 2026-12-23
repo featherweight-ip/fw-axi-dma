@@ -24,6 +24,7 @@ The original is not copied here: it comes from `packages/verilog-axi`, unmodifie
 ivpm update && direnv allow                  # dependencies and tools, as listed in ivpm.yaml
 direnv exec . python bench/run.py            # baseline: original, G-form, P-form; 4 configurations x 3 seeds
 direnv exec . checks/hang/run.sh             # hang check: 13 cases against their expected verdicts, about 25 s
+python checks/hang/share.py                   # can channels that share memories stop each other: 9 cases, a search of the first clocks, about 2 min
 direnv exec . python bench/run.py gform --mutant rd-pace --strict    # a planted bug the normal bench misses
 ```
 
