@@ -229,7 +229,7 @@ statuses at every "done", with its timing error reported. The promise is weaker 
 
 - **`zuspec-be-sw`:** a new path from `ProcBlock` to C beside the existing ones, on the `zuspec-rt-core` scheduler. It refuses what it does not
   support, with the source line. Extending the present coroutine path would mean replacing its core anyway.
-- **`zuspec-ir-core`:** channel capacity, which the IR lacks today, and the action analysis, moved out of `checks/hang` so that other backends can use it.
+- **`zuspec-ir-core`:** channel capacity (done: `ItemChannel`, filled in by `ChannelMapper` in `zuspec-fe-sv`), and the action analysis, moved out of `checks/hang` so that other backends can use it.
 - **`zuspec-fe-sv`:** arrays of channel ports; for the third level, `config`, libraries and the `mem` port.
 - **This repo:** the new blocks, the subsystem top, the comparison bench and the measurements.
 
