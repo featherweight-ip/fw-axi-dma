@@ -164,7 +164,8 @@ SPLIT_MUTANTS = {
 # `pform/` is the form that was asked for. The two pass-through blocks are always the G-form ones: the others are slots on pins,
 # made for a channel without a buffer on that side (as in `rd_eng_top`), and here every channel has both buffers.
 ENGINES.update({"copy" + (f"{n}m{m}" if m > 1 else str(n) if n > 1 else ""): dict(
-    top="copy_sys", defines={f"CH{n}": 1, f"MEM{m}": 1}, stimulus=stimulus(n, m), contents=contents(n, m), mutants=MUTANTS, memories=memories(m), channels=n,
+    top="copy_sys", defines={f"CH{n}": 1, f"MEM{m}": 1}, stimulus=stimulus(n, m), contents=contents(n, m), memories=memories(m), channels=n,
+    mutants={**(SHARED_MUTANTS if n > 1 else {}), **(SPLIT_MUTANTS if m > 1 else {})} or MUTANTS,
     pform_mutants=SPLIT_MUTANTS if m > 1 else SHARED_MUTANTS if n > 1 else PFORM_MUTANTS,       # those of the control are caught with one channel
     beats=[*(f"{c}{k}{e}" for k in range(n) for c, e in (("ch", ".data"), ("r[", "]"), ("w[", "]"), ("req_w[", "]"))), *(f"{x}_{c}" for x in names(m) for c in "rw")],
     mixed=[f"{x}_w" for x in names(m)] if n > 1 else [],       # its beats have no number of the channel

@@ -7,8 +7,8 @@ The comparison in every clock is that of `gform.py`: one program with the C and 
 and a router with arrays of channels as ports (`rd_sys2_levels.sv`). `syswr-*`: two write engines that store to one memory
 (`wr_sys2.sv`); its jobs, contents and planted bugs are in `syswr.py`, and the memory at the end is compared too.
 `copy-*`: one copy channel, jobs in and `done` out, with a memory that it reads and writes (`copy_sys.sv`, `syscopy.py`).
-`copy2-*`, `copy4-*`, `copy8-*`: 2, 4 and 8 of them that share the memory; so far only with `--pform`, where the G-form RTL is checked too.
-`copy1m2-*` to `copy8m4-*`: 1 to 8 channels and 2 or 4 memories, each channel copies between all of them; `--pform` only as well.
+`copy2-*`, `copy4-*`, `copy8-*`: 2, 4 and 8 of them that share the memory; per clock and with `--pform`, not yet with `--runs`.
+`copy1m2-*` to `copy8m4-*`: 1 to 8 channels and 2 or 4 memories, each channel copies between all of them; as `copy2-*`.
 It would not see a mistake that both sides share, because both come from the same source. So what leaves each channel in the first
 pass is also compared with what this file computes from the descriptors and the memory alone: the bytes that count, `keep`, `last`,
 the ID, `dest` and `user` of each beat, and the status. Not checked here: which channel the arbiter serves first (only that C and RTL agree).
@@ -78,7 +78,7 @@ CONFIGS = [*(f"sys-{dw}{u}" for dw in (32, 64) for u in ("", "u")), "syslev-32",
 WRITE = ["syswr-32", "syswr-64u"]
 COPY = ["copy-32", "copy-32u", "copy-64", "copy-64u"]
 ALL = [*CONFIGS, *WRITE, *COPY]
-MANY = [f"copy{n}-{w}" for n in (2, 4, 8, *(f"{n}m{m}" for n in (1, 2, 4, 8) for m in (2, 4))) for w in ("32", "32u", "64", "64u")]        # not in ALL: many builds, and only `--pform`
+MANY = [f"copy{n}-{w}" for n in (2, 4, 8, *(f"{n}m{m}" for n in (1, 2, 4, 8) for m in (2, 4))) for w in ("32", "32u", "64", "64u")]        # not in ALL: many builds, and not with `--runs`
 
 # (file, pattern, replacement). None may read an item that is not there: the RTL shows random data then, and both sides would differ.
 MUTANTS = {
@@ -336,8 +336,8 @@ def main():
     a = ap.parse_args()
     if set(a.configs) - {*ALL, *MANY}:
         ap.error(f"configurations: {' '.join([*ALL, *MANY])}")
-    if set(a.configs) & set(MANY) and not a.pform:
-        ap.error("several copy channels or memories: only with --pform")
+    if set(a.configs) & set(MANY) and a.runs:
+        ap.error("several copy channels or memories: not with --runs")
     if a.runs and a.pform:
         ap.error("--runs or --pform, not both")
     if a.runs:
@@ -349,7 +349,9 @@ def main():
         # One build for each configuration first: two seeds must not build in the same folder.
         list(ex.map(lambda c: build_rtl(c, GDesign(c, RV_BUF=a.buf), a.buf), a.configs))
         failed = report([(f"{c} seed {s}", ex.submit(check, c, a, s)) for c in a.configs for s in a.seed])
-        planted = [(m, s, ex.submit(plant, m, a, s)) for m in (all_planted(a) if a.mutants else ()) for s in (False, True)]
+        # With several channels or memories only in the C: `--pform` plants the same bugs in both, where the jobs must show them.
+        sides = (False,) if set(a.configs) <= set(MANY) else (False, True)
+        planted = [(m, s, ex.submit(plant, m, a, s)) for m in (all_planted(a) if a.mutants else ()) for s in sides]
         for m, shared, f in planted:
             name, why, right = f.result()
             failed |= not right

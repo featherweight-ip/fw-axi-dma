@@ -114,6 +114,8 @@ static uint32_t x_;
 static uint32_t rnd(uint32_t n) {{ x_ ^= x_ << 13; x_ ^= x_ >> 17; x_ ^= x_ << 5; return (x_ >> 3) % n; }}
 template <class T> static u128 get(const T &w) {{ u128 v = 0; for (int i = 3; i >= 0; i--) v = v << 32 | w[i]; return v; }}
 template <class T> static void put(T &w, u128 v) {{ for (int i = 0; i < 4; i++) w[i] = (uint32_t)(v >> 32 * i); }}
+template <class T> static int bit(const T &w, int k) {{ return w[k / 32] >> k % 32 & 1; }}
+template <class T> static void set(T &w, int k, bool v) {{ w[k / 32] = (w[k / 32] & ~(1u << k % 32)) | (uint32_t)v << k % 32; }}
 static bool next(FILE *f, u128 *v) {{
     char s[80]; *v = 0;
     if (!fgets(s, sizeof(s), f)) return false;
@@ -128,7 +130,7 @@ int main(int argc, char **argv) {{
     x_ = 2463534242u ^ (uint32_t)atoi(argv[1]) * 7919u; uint32_t stall = (uint32_t)atoi(argv[2]);
     static Vtb d; FILE *f[N] = {{}}, *left[N] = {{}}; bool end[N] = {{}};
     unsigned char valid[N] = {{}}, ready[N] = {{}}; u128 data[N] = {{}}; uint32_t rate[N] = {{}};
-    long items[N] = {{}}, full[N] = {{}}, idle = 0, slept = 0, n, first = 0; int rst_left = 5, resets = 0;
+    long items[N] = {{}}, full[N] = {{}}, idle = 0, slept = 0, n, first = 0; int rst_left = 5, resets = 0, never = 0;
     for (int k = 0; k < N; k++) if (in[k]) {{
         char s[100]; snprintf(s, sizeof(s), "%s.in", names[k]);
         if (!(f[k] = fopen(s, "r"))) {{ perror(s); return 2; }} }}
@@ -145,9 +147,8 @@ int main(int argc, char **argv) {{
             if (in[k] && rst) valid[k] = 0;
             if (in[k] && !rst && !valid[k] && !end[k] && rnd(100) >= rate[k]) {{ valid[k] = next(f[k], &data[k]); end[k] = !valid[k]; }}
             if (out[k]) ready[k] = rnd(100) >= rate[k]; }}
-        uint64_t vv = 0, rr = 0;
-        for (int k = 0; k < N; k++) {{ vv |= (uint64_t)valid[k] << k; rr |= (uint64_t)ready[k] << k; }}
-        d.clk = 0; d.rst = rst; d.p_valid = vv; d.p_ready = rr;
+        for (int k = 0; k < N; k++) {{ set(d.p_valid, k, valid[k]); set(d.p_ready, k, ready[k]); }}
+        d.clk = 0; d.rst = rst;
 {drive}
         d.eval();
         look_t r[N] = {{}}, c[N] = {{}};
@@ -173,12 +174,14 @@ int main(int argc, char **argv) {{
             for (int k = 0; k < N; k++) {{
                 if (in[k] && (!end[k] || valid[k])) {{ printf("clock %ld: %s: input left\\n", n, names[k]); return 1; }}
                 if (r[k].has) {{ printf("clock %ld: %s: an item left\\n", n, names[k]); return 1; }}
-                if (!items[k] || !full[k]) {{ printf("%s: %ld items, full in %ld clocks: nothing was compared\\n", names[k], items[k], full[k]); return 1; }}
+                never += !full[k];
+                if (!items[k] || !full[k] && {full}) {{ printf("%s: %ld items, full in %ld clocks: nothing was compared\\n", names[k], items[k], full[k]); return 1; }}
                 if (in[k]) {{ rewind(f[k]); end[k] = false; }} }}
             first = n; idle = 0;{dump} }}
         if (first && n > first + 40000) break;
     }}{dump_end}
     for (int k = 0; k < N; k++) fprintf(stderr, "%ld %s, ", items[k], names[k]);
+    if (never) fprintf(stderr, "%d channels never full, ", never);
     fprintf(stderr, "%ld clocks, %ld of them asleep, %d resets", n, slept, resets);
     return resets < 20; }}
 """
@@ -224,7 +227,7 @@ def build_rtl(name, design, buf, edit=None):
     """The folder with the Verilated engine and the object file of the program around it. ``edit``: a bug planted in a source."""
     eng, dw, unal = config(name)
     chans, n = design.channels, len(design.channels)
-    assert n <= 64, "the pins of more than 64 channels do not fit in one word"
+    bits = max(n, 65)       # a bit per channel; Verilator makes an array of words of it from 65 bits on
     decl, body, conn, drive, show = [], [], "", [], []
     for k, ch in enumerate(chans):
         i, w, pins = ch.name, design.width(ch), (ch.producer.is_pins, ch.consumer.is_pins)
@@ -241,15 +244,17 @@ def build_rtl(name, design, buf, edit=None):
                 conn += "".join(f", .{a[x]}({v[x]})" for x in v)
         if pins[0]:
             drive.append(f"        put(d.d_{k}, data[{k}]);")
-        show.append(f"        r[{k}] = {{int(d.room >> {k} & 1), int(d.has >> {k} & 1), int(d.valid >> {k} & 1), int(d.ready >> {k} & 1), get(d.item_{k}), get(d.data_{k})}};")
+        show.append(f"        r[{k}] = {{bit(d.room, {k}), bit(d.has, {k}), bit(d.valid, {k}), bit(d.ready, {k}), get(d.item_{k}), get(d.data_{k})}};")
     mems = design.memories
-    tb = (f"module tb(input bit clk, rst, {'input int dump, ' if mems else ''}input bit [{n - 1}:0] p_valid, p_ready, output bit [{n - 1}:0] room, has, valid, ready,\n  "
+    tb = (f"module tb(input bit clk, rst, {'input int dump, ' if mems else ''}input bit [{bits - 1}:0] p_valid, p_ready, output bit [{bits - 1}:0] room, has, valid, ready,\n  "
           + ",\n  ".join(decl) + f");\n  {eng['top']} dut (.clk(clk), .rst(rst){conn});\n" + "\n".join(body)
           + "".join(f'\n  initial $readmemh("{m}.in", dut.{m});' for m in mems)
           + "".join(f'\n  always @(dump) if (dump == 1) $writememh("{m}.out", dut.{m}); else if (dump == 2) $writememh("{m}.out2", dut.{m});' for m in mems)
           + "\nendmodule\n")
     dump = [f" d.dump = {e + 1}; d.eval(); model_dump({e});" if mems else "" for e in (0, 1)]
-    main = MAIN.format(n=n, dump=dump[0], dump_end=dump[1], names=", ".join(f'"{c.name}"' for c in chans), ins=", ".join(str(int(c.producer.is_pins)) for c in chans),
+    # With room for two items some channels between the parts of a big system are never full: they are counted, not refused.
+    full = int(buf == 1 or eng.get("channels", 1) * len(mems) <= 1)
+    main = MAIN.format(n=n, full=full, dump=dump[0], dump_end=dump[1], names=", ".join(f'"{c.name}"' for c in chans), ins=", ".join(str(int(c.producer.is_pins)) for c in chans),
                        outs=", ".join(str(int(c.consumer.is_pins)) for c in chans), drive="\n".join(drive), show="\n".join(show))
     files = sources(eng, "gform")
     text = {f: once(edit[1], edit[2], f.read_text(), f.name) if edit and edit[0] == f.name else f.read_text() for f in files}
@@ -280,7 +285,7 @@ def run(d, rtl, design, seed, stall, edit=None):
     if edit and edit[0] == "C":
         text = once(edit[1], edit[2], text, "C")
     (d / "m.c").write_text(text)
-    san = ["-g", "-fsanitize=undefined,address", "-fno-sanitize-recover=all"]
+    san = ["-g1", "-fsanitize=undefined,address", "-fno-sanitize-recover=all"]
     for cmd in (["gcc", "-O1", "-Wall", "-Wno-unused-function", *san, "-I", str(rtl), "-c", "m.c"],
                 ["g++", *san, "m.o", str(rtl / "rtl.o"), "-o", "m", "-lpthread", "-latomic"]):
         r = subprocess.run(cmd, cwd=d, capture_output=True, text=True)
