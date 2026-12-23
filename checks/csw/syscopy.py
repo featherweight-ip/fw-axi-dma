@@ -85,7 +85,7 @@ MUTANTS = {
     "done-write-error": ("copy_done.sv", r": wr\.item\.error", ": 4'd0"),
     "done-order": ("copy_done.sv", r"rd\.item\.error != 0 \? rd\.item\.error : wr\.item\.error", "wr.item.error != 0 ? wr.item.error : rd.item.error"),
     "memory-step": ("ram.sv", r"rd_word \+ WAW'\(1\)", "rd_word + WAW'(rd_left != 7)"),
-    "memory-read-end": ("ram.sv", r"\(qr\.ar\.addr >> MEM_AW\) != 0", "(qr.ar.addr >> (MEM_AW + 1)) != 0"),
+    "memory-read-end": ("ram.sv", r"\(qr\.ar\.addr >> MEM_AW\) != BASE", "(qr.ar.addr >> (MEM_AW + 1)) != BASE"),
     "store-strobes": ("ram.sv", r"if \(x\.strb\[i\]\)", "if (x.strb[i] || i == 1)"),
     "store-outside": ("ram.sv", r"if \(!wr_none\) mem", "if (!wr_none || w.item.last) mem"),
 }

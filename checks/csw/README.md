@@ -50,6 +50,7 @@ python checks/csw/system.py copy-32 copy-64u --seed 1 --mutants    # one copy ch
 python checks/csw/system.py copy-32 copy-64u --seed 1 --pform --mutants   # P-form RTL against G-form RTL; 1 min when it must build
 python checks/csw/system.py copy2-32 copy4-64u copy8-32u --seed 1 --pform   # 2, 4 and 8 copy channels on one memory; RTL only
 python checks/csw/arrays.py --mutants --synth    # both arbiters and the router alone with 2, 3 and 8 channels, also in runs and in yosys; 35 s
+python checks/csw/split.py --mutants --synth     # `rd_split`, `wr_split`: one channel to 2 and 4 memories (stand-ins, `echo.sv`), as `arrays.py`; 75 s
 python checks/csw/system.py sys-32 sys-32u --seed 1 --mutants -j 1     # 25 s
 python checks/csw/system.py --seed 1 --runs --mutants   # the C that does many clocks in one call; about 30 s
 python checks/csw/speed.py sys-32 --only rtl-g c-g c-gr --buf 2 --parts   # speed, and which module takes the time; 10 s

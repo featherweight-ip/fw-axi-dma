@@ -1,4 +1,4 @@
-// A memory of 2**MEM_AW bytes at address 0 with a read side and a write side that work at the same time, G-form on the library
+// A memory of 2**MEM_AW bytes at address BASE << MEM_AW with a read side and a write side that work at the same time, G-form on the library
 // rv_if. INCR bursts of full beats; each side takes its bursts one after the other. A burst does not cross 4 KB, so its beats
 // are all inside or all outside. Outside there is nothing: reads give 0, writes are dropped, and both answer DECERR.
 // The answer to a write goes out with the last beat, so whoever has it finds the data stored. A word that is read and
@@ -6,7 +6,7 @@
 // fw_choice: what a read finds depends on when it comes, if a write to the same bytes is under way. As with AXI, who needs the
 // new data waits for the answer to the write.
 (* fw_choice *)
-module ram #(parameter int MEM_AW = 16) (
+module ram #(parameter int MEM_AW = 16, parameter int BASE = 0) (
     input logic clk,
     input logic rst,
     rv_if.cons  ar,   // sys_ar_t
@@ -57,7 +57,7 @@ module ram #(parameter int MEM_AW = 16) (
                 rd_ch   <= qr.ch;
                 rd_word <= WAW'(qr.ar.addr >> BS);
                 rd_left <= qr.ar.len;
-                rd_none <= (qr.ar.addr >> MEM_AW) != 0;
+                rd_none <= (qr.ar.addr >> MEM_AW) != BASE;
                 rd_run  <= 1'b1;
                 ar.pop();
             end
@@ -70,7 +70,7 @@ module ram #(parameter int MEM_AW = 16) (
             if (aw.has && !wr_run) begin : wr_start
                 wr_ch   <= qw.ch;
                 wr_word <= WAW'(qw.aw.addr >> BS);
-                wr_none <= (qw.aw.addr >> MEM_AW) != 0;
+                wr_none <= (qw.aw.addr >> MEM_AW) != BASE;
                 wr_run  <= 1'b1;
                 aw.pop();
             end
