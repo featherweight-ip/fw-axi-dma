@@ -4,15 +4,18 @@
 Verilator, gives both the same input, and compares every item of every channel, in order, also inside the engine.
 
 ```
-python checks/csw/pform.py                        # the read engine: 32 and 64 bits, `u` = unaligned; about 15 s when it must build
-python checks/csw/pform.py --mutants              # also 14 planted bugs, each must be caught; 35 s
+python checks/csw/pform.py                        # both engines (rd, wr): 32 and 64 bits, `u` = unaligned; about 25 s when it must build
+python checks/csw/pform.py --mutants              # also 29 planted bugs, each must be caught; 40 s
 python checks/csw/pform.py rd-64u --seed 2 --stall 70
 ```
 
 - The input is random, with the hard places made likely: lengths beside a beat and a burst, transfers that end beside a
   4 KB boundary, an address that wraps, one length that uses the top bit, error responses. The R beats are exactly those
   the descriptors need, so an engine that takes one too few or waits for one too many is seen.
-- The RTL's pins stall at random. The C has no time: the comparison says nothing about cycles.
-- A length of 0 is not in the input.
+- Pins stall at random on both sides. The C has no time: there a stalled pin lets the other threads go first, sometimes for
+  long, so that every channel fills and runs empty. The comparison says nothing about cycles.
+- Write engine: one AXIS frame per descriptor, which ends with the transfer, before it or after it; and exactly the B
+  responses needed, one per burst.
+- A length of 0 is in the input of the write engine (no burst, no status, the frame is dropped), not of the read engine.
 - Simulation only: this is a test, not a proof.
 - Another engine is one entry in `ENGINES`: its files, its top, its input.

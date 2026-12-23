@@ -3,8 +3,9 @@
     python checks/csw/pform.py [rd-32 rd-32u rd-64 rd-64u ..] [--seed N] [--stall N] [--mutants]
 
 Both sides are made from the same source (`model/pform/`): the C by zuspec-fe-sv and zuspec-be-sw, the RTL by Verilator.
-Both get the same input files. The RTL gets them with random stalls on every pin; the C has no time. Compared: what
-enters each channel, also the ones inside the engine, and that both took all their input. `--mutants` plants bugs in
+Both get the same input files, with random stalls on every pin; the C has no time, there a stalled pin lets the other
+threads go first, so that channels fill and run empty. Compared: the items of each channel, also of the ones inside
+the engine (in C those at output pins as they leave), and that both took all their input. `--mutants` plants bugs in
 the C side, one at a time; each must be caught in at least one of the configurations.
 
 Everything about an engine is in `ENGINES`; the rest works from the elaborated top. Output: `rundir/csw/pform/`."""
@@ -15,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -42,9 +44,8 @@ def pack(*fields):
     return v
 
 
-def read_stimulus(rng, dw, unal, n=250):
-    """Descriptors, and exactly the R beats they need."""
-    strb, desc, beats = dw // 8, [], 0
+def transfers(rng, strb, unal, n):
+    """Addresses and lengths, with those that are likely to go wrong made likely."""
     edges = [k * strb + d for k in (1, 2, 15, 16, 17, 32) for d in (-1, 0, 1)]
     for i in range(n):
         size = rng.choice([rng.randint(1, 3 * strb), rng.choice(edges), rng.randint(1, 700)])
@@ -54,6 +55,13 @@ def read_stimulus(rng, dw, unal, n=250):
             size = max(1, 0x1000 - (addr & (0xfff if unal else 0xfff & -strb)) + rng.randint(-1, 1))
         if i == n // 2:
             size, addr = 0x90003, 0xfffffff1        # the upper bits of the counters, and an address that wraps
+        yield addr, size
+
+
+def read_stimulus(rng, dw, unal, n=250):
+    """Descriptors, and exactly the R beats they need."""
+    strb, desc, beats = dw // 8, [], 0
+    for addr, size in transfers(rng, strb, unal, n):
         desc.append(pack((addr, AW), (size, 20), (rng.getrandbits(8), 8), (rng.getrandbits(8), 8),
                          (rng.getrandbits(8), 8), (rng.getrandbits(1), 1)))
         beats += (size + (addr % strb if unal else 0) - 1) // strb + 1
@@ -61,10 +69,43 @@ def read_stimulus(rng, dw, unal, n=250):
     return {"desc": desc, "r": [pack((rng.getrandbits(dw), dw), (x, 2)) for x in resp]}
 
 
+def write_stimulus(rng, dw, unal, n=250):
+    """Descriptors, one AXIS frame for each, and exactly the B responses they need (one per burst). A frame ends with
+    the transfer, before it (the engine then stops after that burst) or after it (the engine drops the rest)."""
+    strb, desc, axis, bursts = dw // 8, [], [], 0
+    full = (1 << strb) - 1
+    for i, (addr, size) in enumerate(transfers(rng, strb, unal, n)):
+        if rng.random() < .03:
+            size = 0                                # no burst and no status; the frame is dropped
+        desc.append(pack((addr, AW), (size, 20), (rng.getrandbits(8), 8)))
+        need = (size + strb - 1) // strb            # the beats the engine takes before it drops the rest
+        beats, last = need, full >> -size % strb
+        if i != n // 2 and rng.random() < .4:
+            beats = rng.choice([rng.randint(1, max(1, need)), need - 1, need + 1, need + rng.randint(1, 9)])
+            last = full >> rng.randrange(strb)
+        beats = max(1, beats)
+        keep = [full if rng.random() < .97 else rng.getrandbits(strb) for _ in range(beats - 1)] + [last]
+        ids = [rng.getrandbits(17) for _ in range(2)]
+        for j, k in enumerate(keep):                # id, dest and user change in the frame: the last beat's count
+            axis.append(pack((rng.getrandbits(dw), dw), (k, strb), (j == beats - 1, 1), (ids[j == beats - 1], 17)))
+        off = addr % strb if unal else 0
+        addr, left, out, fin = addr - addr % strb + off, size, 0, False
+        while left and not fin:
+            o = addr % strb
+            burst = min(left, 16 * strb - o, 0x1000 - addr % 0x1000)
+            addr, left, out, bursts = addr + burst, left - burst, out + (burst + o - 1) // strb + 1, bursts + 1
+            over = keep[out - 1] >> strb - off if out <= min(need, beats) else 0    # bytes for the next beat
+            fin = beats <= min(need, out) and not over
+    return {"desc": desc, "axis": axis, "b": [0 if rng.random() < .9 else rng.randint(1, 3) for _ in range(bursts)]}
+
+
 ENGINES = {
     "rd": dict(top="rd_eng_top", stimulus=read_stimulus,
                files=["rv_if.sv", "rd_eng_top_types_pkg.sv", "pform/rd_addr.sv", "pform/rd_cmd_chan.sv",
                       "pform/rd_data.sv", "pform/rd_eng_top.sv"]),
+    "wr": dict(top="wr_eng_top", stimulus=write_stimulus,
+               files=["rv_if.sv", "wr_eng_top_types_pkg.sv", "pform/wr_eng.sv", "pform/wr_sts_chan.sv",
+                      "pform/wr_sts.sv", "pform/wr_eng_top.sv"]),
 }
 CONFIGS = [f"{e}-{dw}{u}" for e in ENGINES for dw in (32, 64) for u in ("", "u")]
 
@@ -80,9 +121,24 @@ MUTANTS = {
     "one-beat-less": ("rd", "rd_data.sv", r"out_left = c\.out_cycles;", "out_left = c.out_cycles - 1;"),
     "status-twice": ("rd", "rd_data.sv", r"sts\.put\(st\);", "sts.put(st); sts.put(st);"),
     "beat-not-taken": ("rd", "rd_data.sv", r"cmd\.get\(c\);", "cmd.get(c); if (c.in_cycles == 7) c.in_cycles = 6;"),
+    "wr-4k-boundary": ("wr", "wr_eng.sv", r"if \(to_4k < burst\)", "if (to_4k + 1 < burst)"),
+    "aw-len-offset": ("wr", "wr_eng.sv", r"burst \+ off - 1", "burst - 1"),
+    "strobe-shift": ("wr", "wr_eng.sv", r"\(glast \? ksh : '0\)", "'0"),
+    "strobe-first": ("wr", "wr_eng.sv", r"fmask = '1;", ""),
+    "strobe-save": ("wr", "wr_eng.sv", r"ksave = kin;", ""),
+    "data-save": ("wr", "wr_eng.sv", r"save = rd;", ""),
+    "early-tlast-ignored": ("wr", "wr_eng.sv", r"left != 0 && !fin\)", "left != 0)"),
+    "early-tlast-bytes": ("wr", "wr_eng.sv", r"fin = ended && [^;]*;", "fin = ended;"),
+    "frame-not-dropped": ("wr", "wr_eng.sv", r"while \(!ended\)", "if (!ended)"),
+    "stale-tlast": ("wr", "wr_eng.sv", r"ended = 1'b0;", ""),
+    "id-of-first-beat": ("wr", "wr_eng.sv", r"e\.id = x\.id;", "if (in_left == CCW'((d.len + LEN_W'(STRB - 1)) >> BS) - 1) e.id = x.id;"),
+    "status-length": ("wr", "wr_eng.sv", r"e\.len = d\.len - left;", "e.len = d.len;"),
+    "wr-sticky-error": ("wr", "wr_sts.sv", r"(?s)(sts\.put\(s\);\s*)bresp = 2'b00;", r"\g<1>"),
+    "error-kind": ("wr", "wr_sts.sv", r"bresp\[1\] & bresp\[0\]", "bresp[1]"),
     # in the generated C: the channels, the waits, the widths
     "ring-order": (None, "C", r"c->r = c->r \+ 1 == 3 \? 0 : c->r \+ 1;", "c->r = c->r == 0 ? 2 : c->r - 1;"),
     "full-ignored": (None, "C", r"n == 3\)", "n == 4)"),
+    "w-full-ignored": ("wr", "C", r"io->w->n == 1\)", "io->w->n == 2)"),     # "full-ignored" is of the status entries
     "empty-ignored": (None, "C", r"n == 0\) \{", "n == 9) {"),
     "no-wake": (None, "C", r"c->getter = 0; zsp_timebase_schedule\(tb, t\);", ""),
     "counter-width": ("rd", "C", r"(l->left = [^;]*?)0xfffffull", r"\g<1>0x7ffffull"),
@@ -114,13 +170,18 @@ HARNESS = """
 #include "zsp_alloc.h"
 typedef unsigned __int128 u128;
 {channels}
-static struct {{ const void *chan; FILE *f; u128 (*pack)(const void *); }} logs[{count}];
+static struct {{ const void *chan; int leaves; FILE *f; u128 (*pack)(const void *); }} logs[{count}];
 static void put_hex(FILE *f, u128 v) {{ fprintf(f, "%llx%016llx\\n", (unsigned long long)(v >> 64), (unsigned long long)v); }}
+/* An item is written down when it enters its channel; when it leaves, if it leaves through pins. */
+static void see(const void *c, const void *item, int leaves) {{
+    for (int i = 0; i < {count}; i++) if (logs[i].chan == c) {{
+        if (logs[i].leaves == leaves) put_hex(logs[i].f, logs[i].pack(item));
+        return; }}
+    abort(); }}
 static void on_push(const void *c, const void *item) {{
     static long pushes;
-    if (++pushes > 20000000) {{ fprintf(stderr, "runaway\\n"); exit(3); }}
-    for (int i = 0; i < {count}; i++) if (logs[i].chan == c) {{ put_hex(logs[i].f, logs[i].pack(item)); return; }}
-    abort(); }}
+    if (++pushes > 2000000) {{ fprintf(stderr, "runaway\\n"); exit(3); }}
+    see(c, item, 0); }}
 {packs}
 static int get_hex(FILE *f, u128 *v) {{
     char s[80]; *v = 0;
@@ -129,13 +190,21 @@ static int get_hex(FILE *f, u128 *v) {{
     return 1; }}
 static zsp_frame_t *start(zsp_thread_t *th, zsp_task_func f) {{
     zsp_frame_t *r = zsp_timebase_alloc_frame(th, 8, f); r->idx = 1; return r; }}
+/* A pin that lets the other threads go first: often a few times, seldom so long that every channel fills or empties. */
+static int stall;
+static int pause(int *left) {{
+    if (*left) return --*left > 0;
+    if (rand() % 100 < stall) *left = rand() % 50 ? 1 + rand() % 4 : 1 + rand() % 1000;
+    return *left > 0; }}
 {ends}
 static FILE *file(const char *name, const char *ext, const char *mode) {{
     char s[200]; snprintf(s, sizeof(s), "%s.%s", name, ext);
     FILE *f = fopen(s, mode); if (!f) {{ perror(s); exit(2); }} return f; }}
-int main(void) {{
+int main(int argc, char **argv) {{
     zsp_alloc_t al; zsp_timebase_t tb;
 {setup}
+    if (argc != 3) return 2;
+    srand((unsigned)atoi(argv[1])); stall = atoi(argv[2]);
     zsp_alloc_malloc_init(&al); zsp_timebase_init(&tb, &al, ZSP_TIME_NS);
 {threads}
     while (zsp_timebase_run(&tb)) ;
@@ -144,16 +213,19 @@ int main(void) {{
 """
 FEED = """static FILE *in_{n};
 static zsp_frame_t *feed_{n}(zsp_timebase_t *tb, zsp_thread_t *th, int idx, va_list *a) {{
-    u128 v; (void)a;
+    static int left; u128 v; (void)a;
     if (!idx) return start(th, feed_{n});
     while (ch_{n}.n < {cap}) {{
+        if (pause(&left)) {{ zsp_timebase_yield(th); return th->leaf; }}
         if (!get_hex(in_{n}, &v)) return zsp_timebase_return(th, 0);
         ch_{n}.q[ch_{n}.w] = {unpack}; {c}_push(tb, &ch_{n}); }}
     ch_{n}.putter = th; th->flags |= ZSP_THREAD_FLAGS_BLOCKED; return th->leaf; }}"""
 DRAIN = """static zsp_frame_t *drain_{n}(zsp_timebase_t *tb, zsp_thread_t *th, int idx, va_list *a) {{
-    (void)a;
+    static int left; (void)a;
     if (!idx) return start(th, drain_{n});
-    while (ch_{n}.n) {c}_pop(tb, &ch_{n});
+    while (ch_{n}.n) {{
+        if (pause(&left)) {{ zsp_timebase_yield(th); return th->leaf; }}
+        see(&ch_{n}, &ch_{n}.q[ch_{n}.r], 1); {c}_pop(tb, &ch_{n}); }}
     ch_{n}.getter = th; th->flags |= ZSP_THREAD_FLAGS_BLOCKED; return th->leaf; }}"""
 
 
@@ -204,7 +276,7 @@ class Design:
         t, ct = self.prog.types, self.ctype
         conv = lambda f, c, v: f(c.item, v) if c.item.struct else v
         ends, threads = [], []
-        setup = [f'    logs[{i}].chan = &ch_{c.name}; logs[{i}].f = file("{c.name}", "c", "w"); logs[{i}].pack = pack_{c.name};'
+        setup = [f'    logs[{i}].chan = &ch_{c.name}; logs[{i}].leaves = {int(c.consumer.is_pins)}; logs[{i}].f = file("{c.name}", "c", "w"); logs[{i}].pack = pack_{c.name};'
                  for i, c in enumerate(self.channels)]
         for ch in self.channels:
             c = ct[ch.name]
@@ -229,20 +301,28 @@ class Design:
             packs=packs, ends="\n".join(ends), setup="\n".join(setup), threads="\n".join(threads), finish=finish))
 
 
-def run_c(d, design, edit=None):
+GCC = ["gcc", "-O1", "-Wall", "-g", "-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-I", rt.include_dir()]
+
+
+def build_runtime(d):
+    """The runtime's object files, which every program here links: built once per call of this script."""
+    subprocess.run([*GCC, "-c", *map(str, rt.source_files())], cwd=d, check=True)
+    return sorted(map(str, Path(d).glob("*.o")))
+
+
+def run_c(d, design, runtime, seed, stall, edit=None):
     """Builds and runs the C in folder ``d``, which has the input files. Returns its complaints."""
     text = design.c_text()
     if edit and edit[0] == "C":
         text = once(edit[1], edit[2], text, "C")
     (d / "m.c").write_text(text)
-    r = subprocess.run(["gcc", "-O1", "-Wall", "-g", "-fsanitize=undefined,address",
-                        "-fno-sanitize-recover=all", "-I", rt.include_dir(), "m.c", *map(str, rt.source_files()), "-o", "m", "-lm"],
+    r = subprocess.run([*GCC, "m.c", *runtime, "-o", "m", "-lm"],
                        cwd=d, capture_output=True, text=True)
     (d / "gcc.log").write_text(r.stderr)
     if r.returncode:
         raise SystemExit(f"gcc: {d}/gcc.log\n{r.stderr[:1500]}")
     try:
-        r = subprocess.run(["./m"], cwd=d, capture_output=True, text=True, timeout=60, env={"ASAN_OPTIONS": "detect_leaks=0"})
+        r = subprocess.run(["./m", str(seed), str(stall)], cwd=d, capture_output=True, text=True, timeout=60, env={"ASAN_OPTIONS": "detect_leaks=0"})
     except subprocess.TimeoutExpired:
         return ["the C does not end"]
     return r.stdout.splitlines() + ([f"the C stops with {r.returncode}: {r.stderr[:300]}"] if r.returncode else [])
@@ -348,7 +428,7 @@ def compare(design, rtl, d):
     return bad, count
 
 
-def check(name, seed, stall, mutants):
+def check(name, runtime, seed, stall, mutants):
     t0 = time.time()
     design = Design(name)
     eng, dw, unal = config(name)
@@ -366,7 +446,7 @@ def check(name, seed, stall, mutants):
     base = fresh("same")
     bad = run_rtl(base, build_rtl(name, design), seed, stall)
     rtl = {c.name: items(base / f"{c.name}.rtl") for c in design.channels}
-    bad = [f"RTL: {x}" for x in bad] + [f"C: {x}" for x in run_c(base, design)]
+    bad = [f"RTL: {x}" for x in bad] + [f"C: {x}" for x in run_c(base, design, runtime, seed, stall)]
     diff, count = compare(design, rtl, base)
     caught = {}
     for m in mutants:
@@ -374,7 +454,7 @@ def check(name, seed, stall, mutants):
         if engine in (None, name.split("-")[0]):
             x = fresh(m)
             md = Design(name, edit)
-            why = run_c(x, md, edit)
+            why = run_c(x, md, runtime, seed, stall, edit)
             caught[m] = (why + compare(md, rtl, x)[0] or [None])[0]
             if caught[m]:
                 shutil.rmtree(x)        # 10 to 30 MB each; one that is not caught stays, to look at
@@ -385,14 +465,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("configs", nargs="*", default=CONFIGS)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--stall", type=int, default=30, help="percent of the cycles in which a pin stalls")
+    ap.add_argument("--stall", type=int, default=30, help="how often a pin stalls, in percent")
     ap.add_argument("--mutants", action="store_true")
     ap.add_argument("-j", type=int, default=2)
     a = ap.parse_args()
     if set(a.configs) - set(CONFIGS):
         ap.error(f"configurations: {' '.join(CONFIGS)}")
-    with ThreadPoolExecutor(a.j) as ex:
-        done = [(c, ex.submit(check, c, a.seed, a.stall, MUTANTS if a.mutants else ())) for c in a.configs]
+    OUT.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="rt-", dir=OUT) as d, ThreadPoolExecutor(a.j) as ex:
+        runtime = build_runtime(d)
+        done = [(c, ex.submit(check, c, runtime, a.seed, a.stall, MUTANTS if a.mutants else ())) for c in a.configs]
     failed, caught = False, {}
     for c, f in done:
         try:
