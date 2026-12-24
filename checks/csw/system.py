@@ -35,6 +35,10 @@ bugs in the adapters around those engines.
 all and the original in channel 0. The simulator says which one each channel has, and a run fails if that is not the one asked for (`pick.py`).
 `--mutants` plants wrong rules in the config, which Verilator takes without a message; they need channel 0 to differ from the others.
 
+`--runs --pick gform,1=pform`: the C of `--runs`, made from the design with the same `config`: the front end reads the same libraries and rules. The run
+prints which version each channel has in the C, and fails if it is not the one asked for. `orig` can't be in the C: the message names the channel's
+instance and the module. `--mutants` plants the same wrong rules.
+
 `--runs --pform`: the C of `--runs`, but with the P-form of those blocks, in one program with the G-form arbiters, against the G-form RTL
 as with `--runs`. Every loop over beats must go many beats at a time when its channels have room. `--mutants` plants the bugs of both options,
 and in the generated C those of a process that stops and goes on: waits, its place, what wakes it, what a run keeps."""
@@ -262,10 +266,14 @@ class PRunDesign(gruns.RunDesign):
 
 def in_runs(name, a, seed, n, sub, rtl, edit=None):
     """The C in runs with room ``n``, with `--pform` of the P-form blocks: (its complaints and differences, what is wrong with the contents, counts, items moved)."""
-    x = gruns.prepare(name, options(a, seed), f"p-{sub}" if a.pform else sub)
-    design = (PRunDesign if a.pform else gruns.RunDesign)(name, edit, room={b: n for b in config(name)[0]["beats"]})
+    x = gruns.prepare(name, options(a, seed), f"p-{sub}" if a.pform else f"pick-{a.pick}-{sub}" if a.pick else sub)
+    design = (PRunDesign if a.pform else gruns.RunDesign)(name, edit, room={b: n for b in config(name)[0]["beats"]},
+                                                          versions=picked(name, a.pick) if a.pick else None)
     why = run_c(x, design, [], seed, a.stall, edit)
-    if a.pform and n >= 4:      # otherwise equal results would say nothing about the loops over beats
+    if a.pick:
+        why = design.wrong_choice + why
+        print(f"{name} seed {seed} room {n}: the C has " + ", ".join(f"channel {k} {v}" for k, v in enumerate(design.seen)))
+    if n >= 4:      # otherwise equal results would say nothing about the loops over beats
         why += [f"{x.process} line {x.loc.line}: the loop over beats goes one by one: {x.why}" for x in design.prog.loops
                 if Path(x.loc.file).name in ("rd_data.sv", "wr_eng.sv") and x.why]
     bad, count, moved = difference(design, rtl, x, config(name)[0].get("mixed", ()), config(name)[0].get("channels", 2))
@@ -293,6 +301,18 @@ def check_runs(name, a, seed):
     return bad, {**count, **places}, {}, time.time() - t0
 
 
+def plant_choice(m, a):
+    """A wrong rule in the config, for the C: the front end's parser refuses it, or what it chose is another version than the one asked for."""
+    for name in a.configs:
+        try:
+            why = gruns.RunDesign(name, ("pick.sv", *pick.WRONG[m]), room={}, versions=picked(name, a.pick)).wrong_choice
+        except SystemExit as e:
+            why = [x for x in str(e).splitlines() if "error: " in x and "nolib" in x]
+        if not why:
+            return f"NOT CAUGHT in {name}"
+    return f"caught in {name}: {why[0].strip()[:150]}"
+
+
 def plant_runs(m, a):
     seed, seen = a.seed[0], []
     for name in a.configs:
@@ -316,8 +336,9 @@ def main_runs(a):
     pform.OUT.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(a.j) as ex:
         list(ex.map(lambda c: pform.build_rtl(c, gruns.RunDesign(c, room={})), a.configs))
-        failed = report([(f"{c}{' P-form' if a.pform else ''} seed {s}", ex.submit(check_runs, c, a, s)) for c in a.configs for s in a.seed])
-        for m, f in [(m, ex.submit(plant_runs, m, a)) for m in (all_planted(a, True) if a.mutants else ())]:
+        failed = report([(f"{c}{' P-form' if a.pform else f' {a.pick}' if a.pick else ''} seed {s}", ex.submit(check_runs, c, a, s)) for c in a.configs for s in a.seed])
+        plant, bugs = (plant_choice, pick.WRONG) if a.pick else (plant_runs, all_planted(a, True))
+        for m, f in [(m, ex.submit(plant, m, a)) for m in (bugs if a.mutants else ())]:
             print(f"planted {m}: {f.result()}")
             failed |= f.result().startswith("NOT")
     return failed
@@ -419,7 +440,7 @@ def main():
     ap.add_argument("--runs", action="store_true", help="the C that does many clocks in one call")
     ap.add_argument("--pform", action="store_true", help="the P-form RTL against the G-form RTL; with --runs the C of the P-form instead")
     ap.add_argument("--orig", action="store_true", help="the RTL with the original's engines (verilog-axi) against that with ours, copy systems only")
-    ap.add_argument("--pick", metavar="VERSION[,CHANNEL=VERSION ..]", help="the RTL with a version for each channel, chosen by a `config`, against ours")
+    ap.add_argument("--pick", metavar="VERSION[,CHANNEL=VERSION ..]", help="the RTL with a version for each channel, chosen by a `config`, against ours; with --runs the C instead")
     ap.add_argument("--room", type=int, nargs="+", default=[0, 64], help="with --runs: items in the channels of the beats; 0: as in the RTL")
     ap.add_argument("-j", type=int, default=2)
     a = ap.parse_args()
@@ -428,8 +449,8 @@ def main():
     if a.orig and (a.runs or a.pform or set(a.configs) - {*COPY, *MANY}):
         ap.error("--orig: RTL only, for the copy systems, without --runs and --pform")
     if a.pick:
-        if a.runs or a.pform or a.orig or set(a.configs) - {*COPY, *MANY}:
-            ap.error("--pick: RTL only, for the copy systems, without --runs, --pform and --orig")
+        if a.pform or a.orig or set(a.configs) - {*COPY, *MANY}:
+            ap.error("--pick: for the copy systems, without --pform and --orig")
         try:
             versions = [picked(c, a.pick) for c in a.configs]
         except ValueError as e:

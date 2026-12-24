@@ -1,11 +1,17 @@
-"""Which version of `copy_channel` each channel of a copy system gets, chosen by a SystemVerilog `config` (for `system.py --pick`).
+"""Which version of `copy_channel` each channel of a copy system gets, chosen by a SystemVerilog `config` (for `system.py --pick`), in Verilator and in
+the front end from which the C is made.
 
 A version is a library with everything of a channel in it, from `copy_channel` down; the rest of the design is once in `work`. The config names
 the library for all channels and for single ones, so the design source has no trace of the choice.
 
 Verilator ignores rules that it does not know or can't apply, without a message. So a run must check the choice. Every file of a library
-is a copy whose module says at the start which instance and library it is (`%m %l`); `wrong` compares that with what was asked for."""
+is a copy whose module says at the start which instance and library it is (`%m %l`); `wrong` compares that with what was asked for.
+The front end reads the same libraries and rules (`compilation`), and `chosen` has the same lines from it."""
 import re
+import tempfile
+from pathlib import Path
+
+import pyslang
 
 VERSIONS = {"gform": "our engines, G-form", "pform": "our engines, P-form", "orig": "the original's engines (verilog-axi)"}
 # Not of one channel. A part that is missing here gets into the libraries, and `wrong` reports it: it is outside the channels.
@@ -13,7 +19,7 @@ SHARED = {"rv_if", "ar_arb", "aw_arb", "burst_hold", "r_route", "ram", "rd_split
 # Wrong rules, planted in the config: (pattern, new text). They apply where channel 0 has another version than the others.
 WRONG = {
     "unknown-library": (r"(instance \S+ use )\w+", r"\1nolib"),
-    "default-liblist": (r"(design work\.tb;)", r"\1 default liblist work gform;"),
+    "default-liblist": (r"(design \S+;)", r"\1 default liblist work gform;"),
     "one-level-deeper": (r"instance (\S+) use (\w+)\.copy_channel", r"instance \1.rd use \2.rd_engine"),
     "no-instance-rule": (r"instance .*?;", ""),
 }
@@ -34,26 +40,27 @@ def parse(text, channels):
     return out
 
 
-def config(versions):
-    """The config, without `default liblist`: it would come before the library of the channel for what is inside the channel."""
+def config(versions, top="tb", system="tb.dut"):
+    """The config for the top module ``top``, with the copy system at ``system``. Without `default liblist`: that would come before the library of the channel for what is inside the channel."""
     common = max(versions, key=versions.count)
     rules = [f"cell copy_channel use {common}.copy_channel;"]
-    rules += [f"instance tb.dut.ch{k} use {v}.copy_channel;" for k, v in enumerate(versions) if v != common]
-    return "\n    ".join(["config pick;", "design work.tb;", "cell rv_if use work.rv_if;", *rules]) + "\nendconfig\n"
+    rules += [f"instance {system}.ch{k} use {v}.copy_channel;" for k, v in enumerate(versions) if v != common]
+    return "\n    ".join(["config pick;", f"design work.{top};", "cell rv_if use work.rv_if;", *rules]) + "\nendconfig\n"
 
 
 def is_shared(f):
     return f.stem in SHARED or f.stem.endswith("_pkg")
 
 
-def copies(files):
-    """{version: files of a design with it} to {version: {file name: text}}, of the files of a channel. Each module says who it is."""
+def copies(files, says=True):
+    """{version: files of a design with it} to {version: {file name: text}}, of the files of a channel. With ``says`` each module says who it is."""
     out = {}
     for version, fs in files.items():
         out[version] = {}
         for f in fs:
             if not is_shared(f):
-                text, n = re.subn(r"^endmodule\b", 'initial $display("version %m %l");\nendmodule', f.read_text(), flags=re.M)
+                sign = 'initial $display("version %m %l");\n' if says else ""
+                text, n = re.subn(r"^endmodule\b", sign + "endmodule", f.read_text(), flags=re.M)
                 assert n == 1, f"{f}: {n} modules, not one"
                 out[version][f.name] = f'`line 1 "{f}" 0\n{text}'
     return out
@@ -68,8 +75,53 @@ def arguments(d, shared, libs):
     return [*args, "-work", "work", *(str(f) for f in shared if not f.stem.endswith("_pkg")), str(d / "tb.sv"), str(d / "pick.sv"), "--top", "pick"]
 
 
-def wrong(lines, versions, libs):
-    """What the simulator says about its instances (`version tb.dut.ch0.rd gform.rd_engine`) against ``versions``: (differences, the version of each channel).
+def compilation(files, versions, top, head, edit=None):
+    """The design read by the front end's parser through libraries, with the config as the top: (compilation, what must live as long as it, errors).
+    ``files``: as for `copies`; ``head``: text before each file, as the defines; ``edit``: a wrong rule, (pattern, new text)."""
+    rules = config(versions, top, top)
+    if edit:
+        rules, n = re.subn(*edit, rules, count=1, flags=re.S)
+        assert n == 1, f"no place for {edit}"
+    options = pyslang.ast.CompilationOptions()
+    options.topModules = {"pick"}
+    options.defaultTimeScale = pyslang.TimeScale.fromString("1ns/1ps")      # only the original's files have one, and slang wants all or none
+    bag, sm = pyslang.Bag([options]), pyslang.SourceManager()
+    loader = pyslang.driver.SourceLoader(sm)
+    with tempfile.TemporaryDirectory() as d:        # a library can only be read from files
+        work = {f.name: f'`line 1 "{f}" 0\n{f.read_text()}' for f in files[versions[0]] if is_shared(f)}
+        for lib, texts in {**copies(files, says=False), "work": work}.items():
+            (Path(d) / lib).mkdir()
+            for n, t in texts.items():
+                (Path(d) / lib / n).write_text(head + t)
+                if lib == "work":
+                    loader.addFiles(f"{d}/{lib}/{n}")
+                else:
+                    loader.addLibraryFiles(lib, f"{d}/{lib}/{n}")
+        (Path(d) / "pick.sv").write_text(rules)
+        loader.addFiles(f"{d}/pick.sv")
+        c = pyslang.ast.Compilation(bag)
+        for t in loader.loadAndParseSources(bag):
+            c.addSyntaxTree(t)
+        errors = [d for d in c.getAllDiagnostics() if d.isError()]
+    return c, (sm, loader), [str(e) for e in loader.errors] + ([pyslang.DiagnosticEngine.reportAll(sm, errors)] if errors else [])
+
+
+def chosen(top):
+    """The instances in the channels below ``top``, elaborated, in the words of the simulator, for `wrong`."""
+    out = []
+
+    def visit(m):
+        if m.kind == pyslang.ast.SymbolKind.Instance and m.definition.name not in SHARED:
+            path = m.hierarchicalPath[len(top.hierarchicalPath):]
+            out.append(f"version tb.dut{path} {m.definition.sourceLibrary.name}.{m.definition.name}")
+
+    for m in top.body:
+        m.visit(visit)
+    return out
+
+
+def wrong(lines, versions, libs, who="the simulator"):
+    """What the simulator (or the front end, ``who``) says about its instances (`version tb.dut.ch0.rd gform.rd_engine`) against ``versions``: (differences, the version of each channel).
     Each channel must have all modules of its library, and no other."""
     found, bad = [set() for _ in versions], []
     for x in lines:
@@ -86,5 +138,5 @@ def wrong(lines, versions, libs):
         want = {f"{v}.{n.split('.')[0]}" for n in libs[v]}
         if cells != want:
             diff = sorted(cells ^ want)
-            bad.append(f"channel {k} should be {v}, the simulator has {seen[-1]}: {', '.join(diff[:3])}{' ..' if len(diff) > 3 else ''}")
+            bad.append(f"channel {k} should be {v}, {who} has {seen[-1]}: {', '.join(diff[:3])}{' ..' if len(diff) > 3 else ''}")
     return bad, seen

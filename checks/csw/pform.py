@@ -273,24 +273,19 @@ def sources(eng, form):
 class Design:
     """An engine of one configuration, read by the front end."""
     form = "pform"
-    versions = None                             # of the channels of a copy system, for `build_rtl`
+    versions = None                             # of the channels of a copy system (`pick.py`)
 
-    def __init__(self, name, edit=None, room=0, **more):
-        """``edit``: a planted bug; ``room``: how many items the channels of the beats hold at least; ``more``: further defines."""
-        self.room = room
+    def __init__(self, name, edit=None, room=0, versions=None, **more):
+        """``edit``: a planted bug; ``room``: how many items the channels of the beats hold at least; ``versions``: for each channel of a copy system,
+        chosen by a `config`; ``more``: further defines."""
+        self.room, self.versions = room, versions
         eng, dw, unal = config(name)
-        c, sm = pyslang.ast.Compilation(), pyslang.SourceManager()
         head = "".join(f"`define {k} {v}\n" for k, v in {**defines(eng, dw, unal), **more}.items())
-        for f in sources(eng, self.form):
-            t = f.read_text()
-            if edit and edit[0] == f.name:
-                t = once(edit[1], edit[2], t, f.name)
-            c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(f'{head}`line 1 "{f}" 0\n{t}', sm, str(f)))
-        errs = [d for d in c.getAllDiagnostics() if d.isError()]
-        if errs:
-            raise SystemExit(pyslang.DiagnosticEngine.reportAll(sm, errs))
-        self.keep = c
+        self.keep = c, _ = self.chosen(eng, head, edit) if versions else self.plain(eng, head, edit)
         top = next(t for t in c.getRoot().topInstances if t.name == eng["top"])
+        if versions:
+            libs = pick.copies({v: sources(eng, v) for v in pick.VERSIONS})
+            self.wrong_choice, self.seen = pick.wrong(pick.chosen(top), versions, libs, "the C")
         types = TypeMapper(SVToZuspecConfig(), ErrorReporter())
         cm = ChannelMapper(types.map_type)
         self.channels = cm.map(top)
@@ -306,6 +301,25 @@ class Design:
             comps[name] = mm.map(m)
             self.check(comps[name], mm)
         self.generate(types.types, comps)
+
+    def plain(self, eng, head, edit):
+        c, sm = pyslang.ast.Compilation(), pyslang.SourceManager()
+        for f in sources(eng, self.form):
+            t = f.read_text()
+            if edit and edit[0] == f.name:
+                t = once(edit[1], edit[2], t, f.name)
+            c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(f'{head}`line 1 "{f}" 0\n{t}', sm, str(f)))
+        errs = [d for d in c.getAllDiagnostics() if d.isError()]
+        if errs:
+            raise SystemExit(pyslang.DiagnosticEngine.reportAll(sm, errs))
+        return c, sm
+
+    def chosen(self, eng, head, edit):
+        c, keep, errs = pick.compilation({v: sources(eng, v) for v in pick.VERSIONS}, self.versions, eng["top"], head,
+                                       edit[1:] if edit and edit[0] == "pick.sv" else None)
+        if errs:
+            raise SystemExit("\n".join(errs))
+        return c, keep
 
     def generate(self, types, comps):
         self.prog = PformProgram(types)

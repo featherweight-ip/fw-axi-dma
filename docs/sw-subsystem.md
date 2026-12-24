@@ -325,7 +325,10 @@ statuses at every "done", with its timing error reported. The promise is weaker 
   itself: `%m %l` in every module of a library.
 - **It works in the real design, in Verilator:** `python checks/csw/system.py copy4m2-32 --pick gform,1=orig,2=pform` gives channel 1 the original's engines, channel 2 the
   P-form and the others the G-form. Memory and statuses are the same as with our G-form everywhere. With `--mutants` four wrong rules are planted; all are found.
-- Our front end does not take a `config` or libraries yet; it builds from a plain list of files.
+- **The fast C follows the same choice:** `python checks/csw/system.py copy2-32 --runs --pick gform,1=pform` reads the design through the same libraries and rules, makes
+  the C with the G-form in channel 0 and the P-form in channel 1, and compares it with the G-form RTL. The run prints the choice and fails if it is another. The same four
+  wrong rules are found. Not possible yet: the C for every clock (`gform.py`) with a choice; it has the G-form only.
+- **A version that can't become C is refused by name:** with `1=orig` the message is `copy_sys.ch1.rd: module rd_engine of library orig is neither an engine nor a slot`.
 
 ### Replacing the channel itself
 
