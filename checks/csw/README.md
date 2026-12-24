@@ -73,3 +73,5 @@ python checks/csw/pure.py copy8m4-32 --pause 5000 --inputs blocks --only c-gpr r
 
 `timing.py` measures how far the time of the accelerator (`system.py --pick accel,memory=object`) is from the detailed copy channel, by size of the job:
 `python checks/csw/timing.py copy-32 copy4m2-32`. With `--pick gform,0=accel`: a mix, each channel against itself among detailed ones only.
+Fast C with a time in clocks: `--side c --pick gform` (our detailed channels, how far off) and `--side both --mutants` (accelerators in C against those in Verilator, with a limit).
+The time is that of the memory ports (`timed` in `sim_mem.h`).

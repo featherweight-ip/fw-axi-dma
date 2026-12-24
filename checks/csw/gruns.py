@@ -72,7 +72,7 @@ int main(int argc, char **argv) {{
         if (!busy && !moved && !waits) break;
         idle = moved ? 0 : idle + 1;
         if (idle > 100000) {{ puts("the C does not come to rest"); return 1; }}
-        if (busy || moved) {{ {tick}busy = eng_run(&t);{tock} }}
+        if (busy || moved) {{ {tick}busy = eng_run(&t);{tock} }}{rest}
     }}
 {finish}
     return 0; }}
@@ -128,6 +128,15 @@ CPU_SETUP = """    if (argv[3][0]) {{
         if (sscanf(argv[3], "%d,%d,%d,%*d,%d,%x", &cpu.on_done, &cpu.ch, &cpu.n, &cpu.write, &cpu.at) != 5 || cpu.ch < 0 || cpu.ch >= {channels}
             || !fast[cpu.ch].job || cpu.at > sizeof(ram) - shared.word) {{ puts("touch: no such access, or not at the job of an accelerator"); return 2; }}
     }}"""
+# With a time in clocks (`timed` of sim_mem.h). Nothing moves any more once no item entered a channel or left through a pin in two calls: then it is the next clock
+# in which something is due. A burst that waits in a memory is asked again and again, so `TURNS` limits how often in one call: it says that there is more to do. `CLOCK` writes down when each `done` leaves.
+REST = """
+        static long seen; static int quiet;
+        quiet = moved || pushes != seen ? 0 : quiet + 1; seen = pushes;
+        if (quiet < 2) busy = 1;
+        else if (sim_mem_next(&shared)) {{ busy = 1; quiet = 0; }}"""
+TURNS = 256
+CLOCK = """fprintf(clk_{n}, "%llu\\n", (unsigned long long)shared.now); """
 METHODS = {"now": "sim_mem_now", "claim": "sim_mem_claim", "release_": "sim_mem_release", "copy": "sim_mem_copy", "read": "sim_mem_read",
            "write": "sim_mem_write", "turn": "sim_mem_turn", "until_": "sim_mem_until", "move": "sim_mem_move"}
 
@@ -135,6 +144,8 @@ METHODS = {"now": "sim_mem_now", "claim": "sim_mem_claim", "release_": "sim_mem_
 class RunDesign(Design):
     form = "gform"
     has_object = True
+    object_header = ROOT / "checks/csw/sim_mem.h"
+    timed = False           # with the shared memory object: `now` is in clocks (`timing.py`)
     processor = False       # with the shared memory object: a processor that touches one word (`conflicts.py`)
 
     def __init__(self, name, *args, **more):
@@ -147,7 +158,7 @@ class RunDesign(Design):
         self.ctype = {ch.name: self.prog.run_channel(ch.item_type, size[ch.name]) for ch in self.channels}
         self.in_object = bool(self.versions) and self.versions.memory == "object"
         if self.in_object:
-            self.prog.objects.bind("mem_if", "sim_mem_t", header=str(ROOT / "checks/csw/sim_mem.h"), functions=METHODS)
+            self.prog.objects.bind("mem_if", "sim_mem_t", header=str(self.object_header), functions=METHODS)
         self.prog.cluster_runs("eng", comps, self.channels, size)
 
     def at_rest(self, name):
@@ -163,7 +174,7 @@ class RunDesign(Design):
         """The shared memory object, as `object_text` of pform.py sets it up: (its C, what `main` does first). ``look``: with the sums of `LOOK`."""
         eng, dw, unal = config(self.name)
         n, mems = len(self.versions), len(self.memories)
-        out = [f"    zsp_mem_init(&shared.m, ram.bytes, sizeof(ram)); shared.word = {dw // 8};"]
+        out = [f"    zsp_mem_init(&shared.m, ram.bytes, sizeof(ram)); shared.word = {dw // 8}; shared.timed = {int(self.timed)}; shared.next = UINT64_MAX;"]
         out += [f"    {p} = &shared;" for p in self.prog.objects.pointers.values()]
         out += [f'    zsp_mem_set_name(&shared.m, {k}, "channel {k}");' for k in range(n)] + [f'    zsp_mem_set_name(&shared.m, {n}, "the owner of the sources");']
         for path, member in self.prog.inputs["eng"].items():
@@ -182,6 +193,11 @@ class RunDesign(Design):
             out.append(CPU_SETUP.format(channels=n))
         return text, out
 
+    def few_turns(self, text):
+        for m in self.memories:
+            text = once(rf"(static int eng_{c_ident(m.rpartition('.')[0])}_run\([^;]*;\s*uint32_t left = )65536u;", rf"\g<1>{TURNS}u;", text, m)
+        return text
+
     def c_text(self):
         setup, pins, finish, files = self.log_setup("t.c_"), [], [], []
         for ch in self.channels:
@@ -192,7 +208,11 @@ class RunDesign(Design):
                 pins.append(FEED.format(n=n, c=c.c_name, unpack=self.item(self.prog.types.unpack, c, "v")))
                 finish.append(f'    if (fgetc(in_{n}) != EOF) printf("unread {ch.name}\\n");')
             if ch.consumer.is_pins:
-                pins.append(DRAIN.format(n=n, c=c.c_name))
+                clock = self.timed and n.startswith("done")
+                pins.append(DRAIN.format(n=n, c=c.c_name).replace("see(", CLOCK.format(n=n) + "see(" if clock else "see("))
+                if clock:
+                    files.append(f"static FILE *clk_{n};")
+                    setup.append(f'    clk_{n} = file("{ch.name}", "clk", "w");')
             finish.append(f'    if ({c.c_name}_items(&t.c_{n}) != {self.at_rest(ch.name)}) printf("left {ch.name} %u\\n", {c.c_name}_items(&t.c_{n}));')
         place, logs = (lambda i, m: f"t.m_{m}"), LOGS
         if self.in_object:
@@ -201,13 +221,17 @@ class RunDesign(Design):
             files.append(text)
             setup += more
             logs = "static void look(const void *c, const void *item);\n" + once(r"see\(c, item, 0\); \}\}", "see(c, item, 0); look(c, item); }}", LOGS, "LOGS")
+        rest = ""
+        if self.timed:
+            logs = once(r"    static long pushes;\n", "", once(r"static void on_push\(", "static long pushes;\nstatic void on_push(", logs, "LOGS"), "LOGS")
+            rest = REST.format()
         setup += [f'    FILL({place(i, m)}, "{m}.in");' for i, m in enumerate(self.memories)]
         finish += [f'    DUMP({place(i, m)}, "{m}.c");' for i, m in enumerate(self.memories)]
         return ("static void on_push(const void *c, const void *item);\n#define ZSP_ON_PUSH on_push\n"
                 "#include <stdio.h>\n#include <stdlib.h>\n"
-                "#define ZSP_GFORM_CHECK(c, t) do { if (!(c)) { puts(t); exit(1); } } while (0)\n" + self.prog.text()
+                "#define ZSP_GFORM_CHECK(c, t) do { if (!(c)) { puts(t); exit(1); } } while (0)\n" + (self.few_turns(self.prog.text()) if self.timed else self.prog.text())
                 + logs.format(channels="", count=len(self.channels), packs=self.packs())
-                + FILL + DUMP + MAIN.format(args=4 if self.processor else 3, tick="shared.now++; " if self.in_object else "", tock=" processor();" if self.processor else "", files="\n".join(files), setup="\n".join(setup), pins="\n".join(pins), finish="\n".join(finish)))
+                + FILL + DUMP + MAIN.format(args=4 if self.processor else 3, rest=rest, tick="shared.now++; " if self.in_object and not self.timed else "", tock=" processor();" if self.processor else "", files="\n".join(files), setup="\n".join(setup), pins="\n".join(pins), finish="\n".join(finish)))
 
 
 def prepare(name, a, sub):

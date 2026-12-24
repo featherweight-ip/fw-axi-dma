@@ -158,7 +158,7 @@ of the other guards out by hand made no measurable difference. `GformProgram.clu
 | level | promise | how it is checked | expected gain at 8 x 4 | measured, one engine | measured at 8 x 4: our subsystem with original engines / unmodified `verilog-axi` |
 |---|---|---|---|---|---|
 | **cycle** (G-form) | the same action in the same cycle as the RTL of the same source | a trace of every channel, cycle by cycle, against Verilator | about 5 times (estimate) | 8 to 11 times | 4 to 7 / 1 to 1.5 times |
-| **burst** (both forms) | the same items in the same order on every channel, same memory, same statuses; time is approximate | channel contents, memory and statuses against Verilator; time error is to be reported (not built: the engine checks compare contents only) | 20 to 50 times (sketch) | 11 to 43 times | 20 to 34 / 5 to 8 times |
+| **burst** (both forms) | the same items in the same order on every channel, same memory, same statuses; time is approximate | channel contents, memory and statuses against Verilator; time error [reported for copy systems](#accelerators-chosen-with-config) | 20 to 50 times (sketch) | 11 to 43 times | 20 to 34 / 5 to 8 times |
 
 The cycle level is what makes the G-form lowering trustworthy: any mistake shows as a first differing cycle. The burst level then has a correct
 reference and removes only timing detail. With several channels, approximate time can change who wins an arbiter. So order is compared per
@@ -399,7 +399,7 @@ Not there yet: the page table. A conflict ends the run with a line such as
 `CONFLICT: the processor reads 00000220..00000227, but channel 0 holds 00000203..00000223 exclusive`. A copy also needs its own claims: an accelerator that
 forgets one is reported. `python checks/mem/mem.py --mutants` compares random calls with a model that counts per byte, and finds 19 planted bugs.
 
-**The same operations exist in C, without time:** `zsp_mem.h` in the runtime of zuspec-be-sw. `python checks/mem/cmem.py --mutants` repeats the random calls of the
+**The same operations exist in C, by themselves without time** ([a time can be added](#accelerators-chosen-with-config)): `zsp_mem.h` in the runtime of zuspec-be-sw. `python checks/mem/cmem.py --mutants` repeats the random calls of the
 Verilator bench there: same reports in the same words, same data; 20 planted bugs are found. The generated C
 calls it for accelerators and for the detailed memories (`system.py --runs --pick accel,memory=object`).
 
@@ -480,6 +480,25 @@ on seed 1, and seed 2 (1 and 4 channels) gives about the same:
 | 8, 4 | -4 to +10 % | 37 to 79 % |
 
 So use it for the time of a whole workload, not for the latency of one job among others. Before the fit it was up to twice too fast: it took one clock per word.
+
+**Fast C has this time too, if asked for** (`timed` in `checks/csw/sim_mem.h`; without it, C still only orders things). The memory ports are the clock: a copy or a burst takes its port for
+so many clocks, and when nothing can move any more the program jumps to the next clock in which something is due. The memories must be on the shared object.
+
+- **Accelerators in C take the same time as in Verilator:** the last `done` of a channel is at most 1.2 % apart (1 and 4 channels, 2 seeds). With several channels single jobs can differ more, since two
+  channels that ask for a port at about the same time may be served in either order. `timing.py copy-32 copy4m2-32 --side both --mutants` fails above 2 %; seven planted bugs are found.
+- **Our detailed channels in fast C** (`timing.py copy4m2-32 --side c --pick gform`) against their exact clocks, which are those of Verilator and of the cycle-exact C. Jobs of up to 1 KB, no stalls, one-item buffers, seed 1:
+
+| Channels, memories, bits | Last `done` of a channel | One job of 256 to 1023 bytes: sum, mean error without sign | One job of 1 to 63 bytes: the same |
+|---|---|---|---|
+| 1, 1, 32 | -12 % | -2 %, 5 % | -36 %, 36 % |
+| 2, 2, 64 | -10 and -12 % | -1 %, 18 % | -26 %, 65 % |
+| 4, 2, 32 | -5 to -10 % | +1 %, 16 % | -27 %, 55 % |
+| 8, 4, 32 | 0 to -12 % | +9 %, 32 % | -25 %, 65 % |
+
+- **It is too fast, mostly for short jobs:** alone, a job lacks about 4 to 10 clocks, the time inside the engines, which has no place in this model. Nothing was fitted for these channels.
+- **Room in the buffers costs accuracy:** with 64 items instead of the RTL's, which makes fast C fast, the totals are off by -24 to +8 % and short jobs by twice as much or more.
+- **Not covered:** bursts outside the memories take no time, so jobs that fail are left out; two-item buffers; pauses. How much speed this time costs is not measured.
+- **Accelerators of 64 bits are too fast,** in Verilator as in C: 40 % in a mix with three detailed channels (`copy4m2-64`). Their numbers were fitted with 32 bits.
 
 In a mix the two kinds share the time of each RAM port: a burst of a detailed RAM waits for the slices of the accelerators that came before it, and they for the
 burst. Without that they did not see each other, and a channel was up to 54 % too fast. Without accelerators the clocks of the detailed memories do not
