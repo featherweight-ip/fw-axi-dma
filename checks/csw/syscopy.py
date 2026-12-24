@@ -84,6 +84,15 @@ def stimulus(channels, mems=1):
     return f
 
 
+def inside(channels, mems):
+    """The jobs without those that have an end outside the memories: an accelerator refuses them."""
+    def fits(v):
+        src, dst, size, _ = split(v, JOB)
+        return max(src, dst) + size <= mems * MEM
+
+    return lambda stim: {n: list(filter(fits, v)) if n.startswith("job") else v for n, v in stim.items()}
+
+
 def contents(channels, mems=1):
     def f(d, dw, unal, ext="out"):
         """What is wrong with each `done` and with the memory at the end, by the jobs and the first memory in folder ``d``."""
@@ -91,13 +100,16 @@ def contents(channels, mems=1):
         mem = bytearray(b"".join(w.to_bytes(strb, "little") for m in memories(mems) for w in items(d / f"{m}.in")))
         END = mems * MEM
         for ch in range(channels):
-            want = []
+            want, sums = [], []
             for v in items(d / f"job{ch}.in"):
                 src, dst, size, tag = split(v, JOB)
                 if not unal:
                     src, dst = src - src % strb, dst - dst % strb       # an aligned engine does not look at these bits
                 data = [mem[a] if a < END else None for a in ((src + i) % (1 << AW) for i in range(size))]
-                missed = False
+                missed, total = False, 0
+                for x in data:
+                    total = (total * 31 + (x or 0)) & 0xffffffff
+                sums.append(total)
                 for i, x in enumerate(data):
                     a = (dst + i) % (1 << AW)
                     if a < END:
@@ -106,6 +118,10 @@ def contents(channels, mems=1):
                         missed = True
                 want.append((tag, 5 if None in data else 7 if missed else 0))       # decode error at the source, at the destination
             got = [tuple(split(v, (8, 4))) for v in items(d / f"done{ch}.{ext}")]
+            seen = d / f"seen{ch}.{ext}"        # of an accelerator: a sum of the destination when `done` came
+            if seen.exists() and items(seen) != sums:
+                i = next((i for i, (x, y) in enumerate(zip(sums, items(seen))) if x != y), min(len(sums), len(items(seen))))
+                bad.append(f"done{ch}: item {i} of {len(sums)}: the bytes were not all in the destination when it came")
             if want != got:
                 i = next((i for i, (a, b) in enumerate(zip(want, got)) if a != b), min(len(want), len(got)))
                 show = lambda x: " ".join(f"{f:x}" for f in x[i]) if i < len(x) else "nothing"
@@ -195,7 +211,7 @@ ORIG_MUTANTS = {
 # `pform/` is the form that was asked for. The two pass-through blocks are always the G-form ones: the others are slots on pins,
 # made for a channel without a buffer on that side (as in `rd_eng_top`), and here every channel has both buffers.
 ENGINES.update({"copy" + (f"{n}m{m}" if m > 1 else str(n) if n > 1 else ""): dict(
-    top="copy_sys", defines={f"CH{n}": 1, f"MEM{m}": 1}, stimulus=stimulus(n, m), contents=contents(n, m), memories=memories(m), claims=claims(n, m), channels=n, count=count(n),
+    top="copy_sys", defines={f"CH{n}": 1, f"MEM{m}": 1}, stimulus=stimulus(n, m), contents=contents(n, m), memories=memories(m), claims=claims(n, m), inside=inside(n, m), channels=n, count=count(n),
     speed={"long": dict(n=128 // n, sizes=(HALF // n // 2, HALF // n)), "short": dict(n=4000 // n, sizes=(1, 700))},      # for `speed.py`
     mutants={**(SHARED_MUTANTS if n > 1 else {}), **(SPLIT_MUTANTS if m > 1 else {})} or MUTANTS,
     pform_mutants=SPLIT_MUTANTS if m > 1 else SHARED_MUTANTS if n > 1 else PFORM_MUTANTS,       # those of the control are caught with one channel

@@ -128,7 +128,10 @@ def prepare(name, a, sub):
     x = OUT / f"{name}-s{a.seed}" / sub
     shutil.rmtree(x, ignore_errors=True)
     x.mkdir(parents=True)
-    for n, v in eng["stimulus"](random.Random(a.seed), dw, unal).items():
+    stim = eng["stimulus"](random.Random(a.seed), dw, unal)
+    if getattr(a, "inside", False):
+        stim = eng["inside"](stim)
+    for n, v in stim.items():
         (x / f"{n}.in").write_text("".join(f"{i:x}\n" for i in v))
     return x
 

@@ -262,12 +262,19 @@ DRAIN = """static zsp_frame_t *drain_{n}(zsp_timebase_t *tb, zsp_thread_t *th, i
 
 def sources(eng, form):
     """The files of an engine in one form. "orig", for the copy systems: the G-form, with the original's engines (verilog-axi) in the place of ours."""
+    if form == "accel":
+        return [f for f in sources(eng, "gform") if pick.is_shared(f)] + [pick.ACCEL]
     if form == "orig":
         ours = ("rd_addr", "rd_cmd_chan", "rd_data", "wr_eng", "wr_sts_chan", "wr_sts", "rd_front")
         files = [f for f in sources(eng, "gform") if f.stem not in ours]
         return [ROOT / f"packages/verilog-axi/rtl/axi_dma_{e}.v" for e in ("rd", "wr")] + \
                [ROOT / "model/orig" / f.name if f.stem in ("rd_engine", "wr_engine") else f for f in files]
     return [ROOT / "model" / f.replace("pform/", form + "/") for f in eng["files"]]
+
+
+def libraries(eng, versions):
+    """The files of each version, for the libraries: all versions, but the accelerator only if a channel has it, since it needs the memory object."""
+    return {v: sources(eng, v) for v in pick.VERSIONS if v != "accel" or v in versions}
 
 
 class Design:
@@ -284,7 +291,7 @@ class Design:
         self.keep = c, _ = self.chosen(eng, head, edit) if versions else self.plain(eng, head, edit)
         top = next(t for t in c.getRoot().topInstances if t.name == eng["top"])
         if versions:
-            libs = pick.copies({v: sources(eng, v) for v in pick.VERSIONS})
+            libs = pick.copies(libraries(eng, self.versions))
             self.wrong_choice, self.seen = pick.wrong(pick.chosen(top), versions, libs, "the C")
         types = TypeMapper(SVToZuspecConfig(), ErrorReporter())
         cm = ChannelMapper(types.map_type)
@@ -315,7 +322,7 @@ class Design:
         return c, sm
 
     def chosen(self, eng, head, edit):
-        c, keep, errs = pick.compilation({v: sources(eng, v) for v in pick.VERSIONS}, self.versions, eng["top"], head,
+        c, keep, errs = pick.compilation(libraries(eng, self.versions), self.versions, eng["top"], head,
                                        edit[1:] if edit and edit[0] == "pick.sv" else None)
         if errs:
             raise SystemExit("\n".join(errs))
@@ -450,12 +457,32 @@ DRIVE = """  int in_{v}; bit end_{v}; bit [{w}-1:0] v_{v};
     end"""
 
 
-def object_text(eng, dw):
-    """In the testbench: the shared memory object, filled and dumped as words like the arrays of `ram`, with the claims of the entry (`claims`)."""
+# For an accelerator: at each new `done` a sum of the bytes at the job's destination, as they are then in the memory object. A long job has no
+# transfers, so while one is open the testbench waits, but not without end.
+SEEN = """  int f_seen{k}, open{k}; bit was{k}; copy_job_t jobs{k} [$];
+  initial f_seen{k} = $fopen("seen{k}.rtl", "w");
+  always @(posedge clk) if (!rst) begin
+    copy_job_t j; bit [31:0] sum, at;
+    open{k} <= open{k} + int'(dut.job{k}.xfer) - int'(dut.done{k}.xfer);
+    if (dut.job{k}.xfer) jobs{k}.push_back(dut.job{k}.data);
+    if (dut.done{k}.valid && !was{k}) begin
+      j = jobs{k}.pop_front(); sum = 0; at = {at};
+      for (int i = 0; i < int'(j.len); i++) sum = sum * 31 + 32'(shared.peek(at + i));
+      $fdisplay(f_seen{k}, "%h", sum);
+    end
+    was{k} <= dut.done{k}.valid && !dut.done{k}.xfer;
+  end"""
+PATIENCE = 200000
+
+
+def object_text(eng, dw, versions):
+    """In the testbench: the shared memory object, filled and dumped as words like the arrays of `ram`, with the claims of the entry (`claims`).
+    An accelerator claims for each job, so its channel gets none here."""
     mems, words = eng["memories"], (1 << 16) * 8 // dw
     each = lambda what: "\n".join(what.format(m=m, i=i) for i, m in enumerate(mems))
-    claims = "\n".join(f"    shared.claim({who}, {base}, {size}, mem_pkg::{mode});" for who, base, size, mode in eng["claims"])
-    return f"""  mem_if #(.AW({16 + (len(mems) - 1).bit_length()}), .DW({dw})) shared (.clk(clk));
+    claims = "\n".join(f"    shared.claim({who}, {base}, {size}, mem_pkg::{mode});" for who, base, size, mode in eng["claims"]
+                       if versions[who:who + 1] != ["accel"])
+    return f"""  mem_if #(.AW({16 + (len(mems) - 1).bit_length()}), .DW({dw}), .PARTIES(32)) shared (.clk(clk));
   bit [{dw - 1}:0] words [{words}];
   initial begin
 {each('    $readmemh("{m}.in", words); store({i});')}
@@ -489,22 +516,30 @@ def build_rtl(name, design, edit=None):
             finish.append(f'      if (!end_{v} || {ch.producer.pins["valid"]}) $display("unread {n}");')
             finish.append(f'      if (dut.{n}.has) $display("left {n}");')
         if ch.consumer.is_pins:
+            body.append(f'  int c_{v}; initial c_{v} = $fopen("{n}.clk", "w");\n  always @(posedge clk) if (dut.{n}.xfer) $fdisplay(c_{v}, "%0d", $time / 10);')
             body.append(f"  always @(posedge clk) {ch.consumer.pins['ready']} <= $urandom_range(99) >= stall;")
         body.append(f'  int f_{v}; initial f_{v} = $fopen("{n}.rtl", "w");\n'
                     f'  always @(posedge clk) if (dut.{n}.xfer) $fdisplay(f_{v}, "%h", dut.{n}.data);')
     in_object = design.versions and design.versions.memory == "object"
     if in_object:
-        body.append(object_text(eng, dw))
+        body.append(object_text(eng, dw, design.versions))
         finish.append("      dump();")
     else:
         body += [f'  initial $readmemh("{m}.in", dut.{m});' for m in eng.get("memories", ())]
         finish += [f'      $writememh("{m}.rtl", dut.{m});' for m in eng.get("memories", ())]
+    any_ = " || ".join(f"dut.{c.name}.xfer" for c in design.channels)
+    fast = [k for k, v in enumerate(design.versions or ()) if v == "accel"]
+    if fast:
+        decl.append("  import sys_types_pkg::*;")
+        body += [SEEN.format(k=k, at="j.dst" if unal else f"j.dst & ~32'd{dw // 8 - 1}") for k in fast]
+        body.append(f"  int quiet; always @(posedge clk) quiet <= ({any_}) ? 0 : quiet + 1;")
+        any_ += f" || (quiet < {PATIENCE} && ({' || '.join(f'open{k} != 0' for k in fast)}))"
     tb = TB.format(decl="\n".join(decl), top=eng["top"], pins="".join(pins), body="\n".join(body),
-                   any=" || ".join(f"dut.{c.name}.xfer" for c in design.channels), finish="\n".join(finish))
+                   any=any_, finish="\n".join(finish))
     files, libs, more = sources(eng, design.form), {}, {}
     if design.versions:
         files = [f for f in files if pick.is_shared(f)]
-        libs, more = pick.copies({v: sources(eng, v) for v in pick.VERSIONS}), {"pick.sv": pick.config(design.versions)}
+        libs, more = pick.copies(libraries(eng, design.versions)), {"pick.sv": pick.config(design.versions)}
         if in_object:
             files.insert(0, ROOT / "model/mem_if.sv")
             libs["object"] = pick.copies({"object": [pick.OBJECT]}, shared=True)["object"]

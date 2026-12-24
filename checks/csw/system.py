@@ -37,6 +37,9 @@ all and the original in channel 0. The simulator says which one each channel has
 
 `--pick gform,memory=object`: the memories keep their bytes in the shared memory object (`model/object/ram.sv`, `model/mem_if.sv`), also with other versions of the
 channels. There each channel has a claim on what it may write, so a write by another is reported. `--mutants` plants bugs in that version, and a config without its rule.
+`--pick accel,memory=object`: an accelerator (`model/accel/copy_channel.sv`) in the place of each channel, or of one (`gform,0=accel,memory=object`). Both sides then get
+only the jobs that stay inside the memories. Compared are every `done`, the bytes at the destination when it comes, and the memory at the end; the clocks of each
+`done` are in `done<channel>.clk` of the run's folder, for a look at the time.
 
 `--runs --pick gform,1=pform`: the C of `--runs`, made from the design with the same `config`: the front end reads the same libraries and rules. The run
 prints which version each channel has in the C, and fails if it is not the one asked for. `orig` can't be in the C: the message names the channel's
@@ -198,7 +201,7 @@ def both(x, name, a, seed, edit=None, rtl_edit=None):
 
 
 def options(a, seed):
-    return argparse.Namespace(buf=a.buf, seed=seed)
+    return argparse.Namespace(buf=a.buf, seed=seed, inside="accel" in (a.pick or ""))
 
 
 def check(name, a, seed):
@@ -258,7 +261,7 @@ def difference(design, rtl, d, mixed=(), engines=2, ext="c", who="C", dw=0):
             bad.append(f"{m}: the {who} stopped before the end and wrote no memory")
         elif m in rtl and rtl[m] != items(end):
             bad.append(f"{m}: at the end the {who} holds something else than the RTL")
-    first = next(n for n in ("mem_ar", "mem0_ar", "mem_aw") if n in c)
+    first = next(n for n in ("mem_ar", "mem0_ar", "mem_aw", "done0") if n in c)
     return bad, count, sum(x != y for x, y in zip(rtl[first], c[first]))
 
 
@@ -352,7 +355,8 @@ def picked(name, text):
 
 
 def in_form(name, form, choice=None):
-    """The channels are those of the G-form: outside the blocks both have the same. Those inside our engines the original does not have."""
+    """The channels are those of the G-form: outside the blocks both have the same. Those inside our engines the original does not have.
+    An accelerator has only jobs and `done`: nothing of its channel counts on the way to the memories, nor what the memories get from all channels."""
     design = gruns.RunDesign(name, room={})
     design.form = form
     if form == "orig":
@@ -361,6 +365,9 @@ def in_form(name, form, choice=None):
         design.form, design.versions = "gform", picked(name, choice)
         original = tuple(f"ch{k}." for k, v in enumerate(design.versions) if v == "orig")
         design.channels = [c for c in design.channels if not (c.name.startswith(original) and INSIDE.search(c.name))]
+        fast = "".join(str(k) for k, v in enumerate(design.versions) if v == "accel")
+        if fast:
+            design.channels = [c for c in design.channels if not re.match(rf"mem|ch[{fast}]\.|\w+\[[{fast}]\]$", c.name)]
     return design
 
 
@@ -374,7 +381,7 @@ def in_pform(name, a, seed, sub, rtl, edit=None):
     eng, dw, _ = config(name)
     if a.pick:
         said, why = [[x for x in why if x.startswith("version ") == is_it] for is_it in (True, False)]
-        other, seen = pick.wrong(said, design.versions, pick.copies({v: pform.sources(eng, v) for v in pick.VERSIONS}),
+        other, seen = pick.wrong(said, design.versions, pick.copies(pform.libraries(eng, design.versions)),
                                  memories=[m.split(".")[0] for m in eng["memories"]])
         why = other + why
         if not edit:

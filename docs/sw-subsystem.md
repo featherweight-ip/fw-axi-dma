@@ -303,6 +303,13 @@ endmodule
 config fast;  design work.copy_system;  cell rv_if use work.rv_if;  cell copy_channel use accel.copy_channel;  endconfig
 ```
 
+**Built for Verilator:** `model/accel/copy_channel.sv`. It differs from the sketch in three points: it has no memory port, but finds the object by the name
+`shared`, as the memories do; it needs no `ID`, since the object gives it a number (`enter`), and its instance path stands in the messages; and it clears the low
+address bits where the aligned engines do. `python checks/csw/system.py copy4m2-32 --pick accel,memory=object --mutants` compares it with the detailed channels:
+every `done`, the bytes at the destination when `done` comes, and the memory at the end are the same, for up to 8 channels and 4 memories. The jobs are random, but
+those with an end outside the memory are left out: there the accelerator stops the run. Five planted bugs and a config without the memory rule are found. Its timing
+error is not measured yet, and fast beside detailed channels is tried in one configuration only.
+
 **The form is P-form plus a memory port.** The same generator handles it, and only the few `mem` operations are new, in the runtime. It is just as
 useful for blocks without a detailed version yet.
 

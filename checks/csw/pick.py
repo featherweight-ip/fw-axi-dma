@@ -9,17 +9,19 @@ is a copy whose module says at the start which instance and library it is (`%m %
 The front end reads the same libraries and rules (`compilation`), and `chosen` has the same lines from it.
 
 `memory=object` chooses a version of the memories too: `model/object/ram.sv`, which keeps the bytes in the shared memory object (`model/mem_if.sv`), an
-instance in the testbench. In Verilator only."""
+instance in the testbench. In Verilator only. `accel` needs it: the accelerator (`model/accel/copy_channel.sv`) moves the bytes there."""
 import re
 import tempfile
 from pathlib import Path
 
 import pyslang
 
-VERSIONS = {"gform": "our engines, G-form", "pform": "our engines, P-form", "orig": "the original's engines (verilog-axi)"}
+VERSIONS = {"gform": "our engines, G-form", "pform": "our engines, P-form", "orig": "the original's engines (verilog-axi)",
+            "accel": "an accelerator: a whole job is one step in the shared memory object"}
 # Not of one channel. A part that is missing here gets into the libraries, and `wrong` reports it: it is outside the channels.
 SHARED = {"rv_if", "ar_arb", "aw_arb", "burst_hold", "r_route", "ram", "rd_split", "wr_split", "copy_sys"}
 OBJECT = Path(__file__).resolve().parents[2] / "model/object/ram.sv"
+ACCEL = Path(__file__).resolve().parents[2] / "model/accel/copy_channel.sv"
 # Wrong rules, planted in the config: (pattern, new text). They apply where channel 0 has another version than the others.
 WRONG = {
     "unknown-library": (r"(instance \S+ use )\w+", r"\1nolib"),
@@ -35,6 +37,15 @@ OBJECT_WRONG = {
     "object-who": ("object/ram.sv", r"int'\(wr_ch\)", "int'(wr_ch ^ 1'b1)"),
     "object-outside": ("object/ram.sv", r"if \(!wr_none\)", "if (!wr_none || w.item.last)"),
 }
+# With an accelerator in some channel.
+ACCEL_WRONG = {
+    "no-memory-rule": OBJECT_WRONG["no-memory-rule"],
+    "accel-align": ("accel/copy_channel.sv", r"dst = j\.dst & ~LOW", "dst = j.dst & ~(LOW >> 1)"),      # shows with an aligned configuration
+    "accel-last-byte": ("accel/copy_channel.sv", r"shared\.copy\(who, dst, src, 33'\(j\.len\)\)", "shared.copy(who, dst, src, 33'(j.len) - 33'(j.len[3:0] == 5))"),
+    "accel-tag": ("accel/copy_channel.sv", r"d\.tag   = j\.tag;", "d.tag = j.tag & 8'h7f;"),
+    "accel-early": ("accel/copy_channel.sv", r"(job\.get\(j\);)(?s:(.*?)(d\.tag   = .*?done\.put\(d\);))", r"\1 \3 \2"),      # the memory at the end is right
+    "accel-source": ("accel/copy_channel.sv", r"(shared\.claim\(who, )src(.*?)SHARE", r"\1src\2EXCLUSIVE"),
+}
 
 
 class Choice(list):
@@ -45,6 +56,8 @@ class Choice(list):
         """The wrong rules and bugs that show with this choice: {name: (file, pattern, new text)}."""
         one = len(self) > 1 and self[0] != self[1] and len(set(self[1:])) == 1       # channel 0 differs from the others
         out = {m: ("pick.sv", *e) for m, e in WRONG.items()} if one else {}
+        if "accel" in self:         # the other wrong rules name parts that an accelerator does not have
+            return {**{m: e for m, e in out.items() if m == "no-instance-rule"}, **ACCEL_WRONG}
         return {**out, **(OBJECT_WRONG if self.memory == "object" else {})}
 
 
@@ -65,6 +78,8 @@ def parse(text, channels):
     for v in out:
         if v not in VERSIONS:
             raise ValueError(f"{v!r} is not a version: {', '.join(VERSIONS)}")
+    if "accel" in out and out.memory != "object":
+        raise ValueError("accel moves the bytes in the shared memory object: add memory=object")
     return out
 
 
@@ -98,12 +113,13 @@ def copies(files, says=True, shared=False):
 
 
 def arguments(d, shared, libs):
-    """The files for Verilator, each library after its name. Packages first, because the libraries use them, and `work` again as the last:
+    """The files for Verilator, each library after its name. Packages first (one is in mem_if.sv), because the libraries use them, and `work` again as the last:
     otherwise Verilator does not find the config."""
-    args = ["-work", "work", *(str(f) for f in shared if f.stem.endswith("_pkg"))]
+    first = [f for f in shared if f.stem.endswith("_pkg") or f.stem == "mem_if"]
+    args = ["-work", "work", *map(str, first)]
     for lib, texts in libs.items():
         args += ["-work", lib, *(str(d / lib / n) for n in texts)]
-    return [*args, "-work", "work", *(str(f) for f in shared if not f.stem.endswith("_pkg")), str(d / "tb.sv"), str(d / "pick.sv"), "--top", "pick"]
+    return [*args, "-work", "work", *(str(f) for f in shared if f not in first), str(d / "tb.sv"), str(d / "pick.sv"), "--top", "pick"]
 
 
 def compilation(files, versions, top, head, edit=None):

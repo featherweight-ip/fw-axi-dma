@@ -8,6 +8,7 @@
 //   read(who, addr), write(who, addr, data, strb)    one bus word of DW bits at a multiple of its size. No claim is needed, but it must respect
 //                                   those there are: a read hits the EXCLUSIVE claims of others, a write all claims of others and its own SHARE.
 //   busy(who, dst, src, size)       waits as long as such a copy takes; it moves nothing. Call it at a clock edge.
+//   enter(name)                     gives a number to a party that has none of its own, from PARTIES-1 down; `name` is for the messages
 //   peek(addr), poke(addr, v)       one byte without any check: to load a memory and to look at it
 //
 // The rule is on byte ranges: two buffers may share a page or a bus word. Two claims that overlap are a conflict unless both are SHARE, also those of
@@ -85,6 +86,15 @@ interface mem_if
 
     function automatic void set_name(input int who, input string text);
         names[who] = text;
+    endfunction
+
+    int n_entered;
+    function automatic int enter(input string text);
+        /*verilator no_inline_task*/
+        n_entered = n_entered + 1;
+        if (n_entered > PARTIES) $fatal(1, "mem_if: more than PARTIES = %0d parties", PARTIES);
+        names[PARTIES - n_entered] = text;
+        return PARTIES - n_entered;
     endfunction
 
     function automatic string range(input addr_t base, input end_t stop);
@@ -306,6 +316,6 @@ interface mem_if
         mem[AW'(addr)] = v;
     endfunction
 
-    modport user (import claim, import release_, import copy, import busy, import read, import write);
+    modport user (import enter, import claim, import release_, import copy, import busy, import read, import write);
 endinterface
 `endif
