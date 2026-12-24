@@ -13,12 +13,14 @@ other channels. `--mutants` plants bugs in the C side, one at a time; each must 
 The clock-exact C of the same source is compared in `gform.py`. The engines and their input are those of `pform.py`.
 Output: `rundir/csw/gruns/`."""
 import random
+import re
 import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import gform
+import pick
 from pform import DUMP, FILL, LOGS, ROOT, Design, arguments, build_rtl, compare, config, items, once, parse, report, run_c, run_rtl
 from zuspec.be.sw.proc import GformProgram
 from zuspec.be.sw.proc.types import c_ident
@@ -126,6 +128,15 @@ class RunDesign(Design):
             self.prog.objects.bind("mem_if", "sim_mem_t", header=str(ROOT / "checks/csw/sim_mem.h"), functions=METHODS)
         self.prog.cluster_runs("eng", comps, self.channels, size)
 
+    def at_rest(self, name):
+        """How many items channel ``name`` holds when all jobs are done. `free` of an accelerator: `take_job` takes nothing from it for its first
+        `shared.ROOM` jobs, and each job puts one item there."""
+        k = re.fullmatch(r"ch(\d+)\.free", name)
+        if not (k and self.versions and self.versions[int(k[1])] == "accel"):
+            return "0"
+        room = re.search(r"parameter int ROOM\s*= (\d+)", pick.MEM_IF.read_text())[1]
+        return f"(fast[{k[1]}].n_jobs < {room} ? fast[{k[1]}].n_jobs : {room})"
+
     def object_setup(self):
         """The shared memory object, as `object_text` of pform.py sets it up: (its C, what `main` does first)."""
         eng, dw, unal = config(self.name)
@@ -155,7 +166,7 @@ class RunDesign(Design):
                 finish.append(f'    if (fgetc(in_{n}) != EOF) printf("unread {ch.name}\\n");')
             if ch.consumer.is_pins:
                 pins.append(DRAIN.format(n=n, c=c.c_name))
-            finish.append(f'    if ({c.c_name}_items(&t.c_{n})) printf("left {ch.name} %u\\n", {c.c_name}_items(&t.c_{n}));')
+            finish.append(f'    if ({c.c_name}_items(&t.c_{n}) != {self.at_rest(ch.name)}) printf("left {ch.name} %u\\n", {c.c_name}_items(&t.c_{n}));')
         place, logs = (lambda i, m: f"t.m_{m}"), LOGS
         if self.in_object:
             place = lambda i, m: f"ram.w[{i}]"

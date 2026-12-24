@@ -321,6 +321,21 @@ def plant_choice(m, a):
     return f"caught in {name}: {why[0].strip()[:150]}"
 
 
+def plant_accel(m, a):
+    """With accelerators, in the C: a wrong rule must show as another version, a bug in a part of the accelerator in the contents or as a conflict."""
+    for name in a.configs:
+        edit = picked(name, a.pick).planted()[m]
+        if edit[0] == "pick.sv":
+            why = gruns.RunDesign(name, edit, room={}, versions=picked(name, a.pick)).wrong_choice
+        else:
+            _, rtl = rtl_items(name, a, a.seed[0], False)
+            diff, wrong, *_ = in_runs(name, a, a.seed[0], a.room[0], m, rtl, edit)
+            why = [x for x in diff if "CONFLICT" in x] + wrong
+        if why:
+            return f"caught in {name}: {why[0].strip()[:170]}"
+    return "NOT CAUGHT"
+
+
 def plant_runs(m, a):
     seed, seen = a.seed[0], []
     for name in a.configs:
@@ -345,7 +360,9 @@ def main_runs(a):
     with ThreadPoolExecutor(a.j) as ex:
         list(ex.map(lambda c: pform.build_rtl(c, gruns.RunDesign(c, room={})), a.configs))
         failed = report([(f"{c}{' P-form' if a.pform else f' {a.pick}' if a.pick else ''} seed {s}", ex.submit(check_runs, c, a, s)) for c in a.configs for s in a.seed])
-        plant, bugs = (plant_choice, pick.WRONG) if a.pick else (plant_runs, all_planted(a, True))
+        plant, bugs = (plant_runs, all_planted(a, True)) if not a.pick else (plant_choice, pick.WRONG)
+        if a.pick and "accel" in picked(a.configs[0], a.pick):
+            plant, bugs = plant_accel, picked(a.configs[0], a.pick).planted()
         for m, f in [(m, ex.submit(plant, m, a)) for m in (bugs if a.mutants else ())]:
             print(f"planted {m}: {f.result()}")
             failed |= f.result().startswith("NOT")
