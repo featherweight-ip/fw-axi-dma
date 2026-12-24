@@ -43,7 +43,7 @@ ACCEL_WRONG = {
     "accel-align": ("accel/copy_channel.sv", r"dst = e\.j\.dst & ~LOW", "dst = e.j.dst & ~(LOW >> 1)"),      # shows with an aligned configuration
     "accel-last-byte": ("accel/copy_channel.sv", r"shared\.copy\(who, e\.dst, e\.src, 33'\(e\.j\.len\)\)", "shared.copy(who, e.dst, e.src, 33'(e.j.len) - 33'(e.j.len[3:0] == 5))"),
     "accel-tag": ("accel/copy_channel.sv", r"d\.tag   = e\.j\.tag;", "d.tag = e.j.tag & 8'h7f;"),
-    "accel-early": ("accel/copy_channel.sv", r"(e = ents\[i % MOST\];)(?s:(.*?)(d\.tag   = .*?done\.put\(d\);))", r"\1 \3 \2"),      # the memory at the end is right
+    "accel-early": ("accel/copy_channel.sv", r"(copy_done_t d;(?s:.*?)e = ents\[i % MOST\];)(?s:(.*?)(d\.tag   = .*?done\.put\(d\);))", r"\1 \3 \2"),      # the memory at the end is right
     "accel-source": ("accel/copy_channel.sv", r"(shared\.claim\(who, )e\.src(.*?)SHARE", r"\1e.src\2EXCLUSIVE"),
 }
 

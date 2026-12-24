@@ -264,7 +264,19 @@ parties. This is useful in itself: it finds software that touches a buffer the D
 **The memory object exists, in Verilator only so far:** `model/mem_if.sv`, with claims on byte ranges, copies that take time, and reads and writes that respect the claims.
 Not there yet: the page table, and C. A conflict ends the run with a line such as
 `CONFLICT: the processor reads 00000220..00000227, but channel 0 holds 00000203..00000223 exclusive`. A copy also needs its own claims: an accelerator that
-forgets one is reported. `python checks/mem/mem.py --mutants` compares random calls with a model that counts per byte, and finds 18 planted bugs.
+forgets one is reported. `python checks/mem/mem.py --mutants` compares random calls with a model that counts per byte, and finds 19 planted bugs.
+
+**Planted conflicts in a whole system are all reported,** with both parties and their bytes: `python checks/csw/conflicts.py --mutants`, two channels on one memory,
+both accelerators or one of them beside a detailed channel. The processor writes a source or touches a destination in use, also those of the next job in line; two channels write the
+same bytes, or one reads what the other writes. Touches after `done`, beside a buffer, or reads of a source are not reported. Four planted bugs in the claims are found.
+
+- **Jobs of one channel** may write the same bytes, or write where an earlier job reads: they are done in order. But a job that reads what the job before it has yet to write is a conflict:
+  wait for `done` first. This is no invention of the model: with two copies of 32 bytes, the detailed channel does read the old bytes. With 256 bytes the write happened to be ahead
+  and the data was right; the accelerator reports both.
+- **From when to when:** from the clock in which the accelerator takes the job until just before `done`. It takes one job beyond the two under way. Jobs that wait in the
+  channel before it are not claimed yet, so a touch of their bytes is not reported.
+- **A detailed channel claims nothing for each job.** The testbench holds its part of the destinations for the whole run, also after `done`, and nobody holds its sources by job.
+  So software errors with buffers are found with accelerators, or where a detailed channel meets one.
 
 **How long a copy takes in it:** the read takes two clocks per bus word, the write starts 16 words after the read, and the copy is over 26 clocks after the
 last word. The next job of the same channel starts while the last one is still being written, with at most two under way. Each RAM has a read port and a write
@@ -292,7 +304,7 @@ module copy_channel #(parameter int ID = 0) (input logic clk, input logic rst,
   always begin
     job_t j;  sts_t s;
     job.get(j);
-    mem.claim(ID, j.src, j.len, SHARE);  mem.claim(ID, j.dst, j.len, EXCLUSIVE);
+    mem.claim(ID, j.dst, j.len, EXCLUSIVE);  mem.claim(ID, j.src, j.len, SHARE);
     mem.busy(ID, j.dst, j.src, j.len);      // waits: delay + bandwidth, shared with other jobs
     mem.copy(ID, j.dst, j.src, j.len);
     mem.release_(ID, j.src, j.len);  mem.release_(ID, j.dst, j.len);

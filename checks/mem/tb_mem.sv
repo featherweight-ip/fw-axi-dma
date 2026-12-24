@@ -49,7 +49,7 @@ module tb_mem;
             for (int p = 0; p < P; p++) begin
                 bit hit;
                 case (what)
-                    1:       hit = ex[p][a] > 0 || (excl && sh[p][a] > 0);
+                    1:       hit = p == who ? !excl && ex[p][a] > 0 : ex[p][a] > 0 || (excl && sh[p][a] > 0);
                     2:       hit = p != who && ex[p][a] > 0;
                     default: hit = lanes[(a - base) % S] && ((p != who && ex[p][a] > 0) || sh[p][a] > 0);
                 endcase

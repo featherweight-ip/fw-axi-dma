@@ -474,18 +474,40 @@ SEEN = """  int f_seen{k}, open{k}; bit was{k}; copy_job_t jobs{k} [$];
   end"""
 PATIENCE = 200000
 
+# With +touch=ON_DONE,CHANNEL,N,CLOCKS,WRITE,ADDR(hex): so many clocks after the N-th job (or `done`) of a channel, the processor reads or writes the
+# word at ADDR. It writes what is there already, so the memory at the end does not depend on it.
+PROCESSOR = """  int n_job [CHANNELS], n_done [CHANNELS];
+  always @(posedge clk) if (!rst) begin
+COUNT
+  end
+  initial begin
+    string text; int on_done, ch, n, clocks, write, who; bit [31:0] addr; bit [STRB*8-1:0] v;
+    if ($value$plusargs("touch=%s", text)) begin
+      if ($sscanf(text, "%d,%d,%d,%d,%d,%h", on_done, ch, n, clocks, write, addr) != 6) $fatal(1, "touch=%s", text);
+      who = shared.enter("the processor");
+      while ((on_done != 0 ? n_done[ch] : n_job[ch]) < n) @(posedge clk);
+      repeat (clocks) @(posedge clk);
+      for (int i = 0; i < STRB; i++) v[8*i +: 8] = shared.peek(addr + i);
+      if (write != 0) shared.write(who, addr, v, '1);
+      else void'(shared.read(who, addr));
+      $display("touched");
+    end
+  end"""
+
 
 def object_text(eng, dw, versions):
     """In the testbench: the shared memory object, filled and dumped as words like the arrays of `ram`, with the claims of the entry (`claims`).
-    An accelerator claims for each job, so its channel gets none here."""
+    An accelerator claims for each job, so its channel gets none here. `+touch=..`: a processor that touches one word (`conflicts.py`)."""
     mems, words = eng["memories"], (1 << 16) * 8 // dw
     each = lambda what: "\n".join(what.format(m=m, i=i) for i, m in enumerate(mems))
     claims = "\n".join(f"    shared.claim({who}, {base}, {size}, mem_pkg::{mode});" for who, base, size, mode in eng["claims"]
                        if versions[who:who + 1] != ["accel"])
+    names = "".join(f'    shared.set_name({k}, "channel {k}");\n' for k in range(len(versions))) + f'    shared.set_name({len(versions)}, "the owner of the sources");\n'
+    counts = "\n".join(f"    n_job[{k}] <= n_job[{k}] + int'(dut.job{k}.xfer); n_done[{k}] <= n_done[{k}] + int'(dut.done{k}.xfer);" for k in range(len(versions)))
     return f"""  mem_if #(.AW({16 + (len(mems) - 1).bit_length()}), .DW({dw}), .PARTIES(32)) shared (.clk(clk));
   bit [{dw - 1}:0] words [{words}];
   initial begin
-{each('    $readmemh("{m}.in", words); store({i});')}
+{names}{each('    $readmemh("{m}.in", words); store({i});')}
 {claims}
   end
   function automatic void store(input int m);
@@ -496,7 +518,8 @@ def object_text(eng, dw, versions):
   endfunction
   task dump();
 {each('    load({i}); $writememh("{m}.rtl", words);')}
-  endtask"""
+  endtask
+{PROCESSOR.replace("STRB", str(dw // 8)).replace("CHANNELS", str(len(versions))).replace("COUNT", counts)}"""
 
 
 def build_rtl(name, design, edit=None):
@@ -572,8 +595,8 @@ def build_rtl(name, design, edit=None):
     return d / "obj/simv"
 
 
-def run_rtl(d, simv, seed, stall):
-    r = subprocess.run([simv, f"+verilator+seed+{seed}", f"+stall={stall}"], cwd=d, capture_output=True, text=True, timeout=600)
+def run_rtl(d, simv, seed, stall, more=()):
+    r = subprocess.run([simv, f"+verilator+seed+{seed}", f"+stall={stall}", *more], cwd=d, capture_output=True, text=True, timeout=600)
     bad = [x for x in r.stdout.splitlines() if x and not x.startswith(("- ", "- S"))]
     return bad + ([f"the simulation stops with {r.returncode}: {r.stderr[:300]}"] if r.returncode else [])
 

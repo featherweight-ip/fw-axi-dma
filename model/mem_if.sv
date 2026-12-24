@@ -11,8 +11,10 @@
 //   enter(name)                     gives a number to a party that has none of its own, from PARTIES-1 down; `name` is for the messages
 //   peek(addr), poke(addr, v)       one byte without any check: to load a memory and to look at it
 //
-// The rule is on byte ranges: two buffers may share a page or a bus word. Two claims that overlap are a conflict unless both are SHARE, also those of
-// one party (a copy whose source and destination overlap).
+// The rule is on byte ranges: two buffers may share a page or a bus word. Two claims of different parties that overlap are a conflict unless both are
+// SHARE. The claims of one party are its jobs in order: all reads in order, all writes in order, but a read does not wait for an earlier write. So only a
+// SHARE claim on bytes that the party already holds EXCLUSIVE is a conflict: a job that reads what the job before it has yet to write. Claim the
+// destination of a job first and then its source, and a copy onto itself is found too.
 //
 // A conflict never waits, since hardware would not: it is reported with both parties and their ranges, one line for each claim that is hit, and
 // ends the simulation. With STOP = 0 it goes on; the call has its effect, and `n_reports`, `r_*` tell a testbench what was found.
@@ -130,6 +132,10 @@ interface mem_if
         r_what = what;
         n_reports = n_reports + 1;
         $display("%0t %m: CONFLICT: %s", $time, text);
+    endfunction
+
+    // After the last line about one call.
+    function automatic void stop_();
         if (STOP) $fatal(1, "mem_if: the memory is used in a way that hardware would not survive");
     endfunction
 
@@ -143,6 +149,7 @@ interface mem_if
         /*verilator no_inline_task*/
         if (end_t'(base) + size <= (end_t'(1) << AW)) return 1'b1;
         report(OUTSIDE, base, {name(who), " uses ", range(base, end_t'(base) + size), ", which is not all in the memory"});
+        stop_();
         return 1'b0;
     endfunction
 
@@ -156,12 +163,13 @@ interface mem_if
         for (int i = 0; i < CLAIMS; i++)
             if (held[i].used && end_t'(base) < held[i].stop && end_t'(held[i].base) < stop
                 && (mode == EXCLUSIVE || held[i].mode == EXCLUSIVE)
-                && (what == CLAIM || held[i].who != who || (what == WRITE && held[i].mode == SHARE))) begin
+                && (held[i].who != who || (what == CLAIM && mode == SHARE) || (what == WRITE && held[i].mode == SHARE))) begin
                 r_with[held[i].who] = 1'b1;
                 report(what, base > held[i].base ? base : held[i].base,
                        {name(who), verb(what), range(base, stop), what == CLAIM ? mode_name(mode) : string'(""), ", but ", name(held[i].who), " holds ",
                         range(held[i].base, held[i].stop), mode_name(held[i].mode)});
             end
+        if (r_what != OK) stop_();
     endfunction
 
     function automatic void claim(input int who, input addr_t base, input end_t size, input mode_t mode);
@@ -194,6 +202,7 @@ interface mem_if
                 return;
             end
         report(NOT_HELD, base, {name(who), " releases ", range(base, end_t'(base) + size), ", which it has not claimed"});
+        stop_();
     endfunction
 
     // Every byte must be in a claim of `who`, one or several.
@@ -218,6 +227,7 @@ interface mem_if
             if (!found) begin
                 report(UNCLAIMED, addr_t'(at), {name(who), dir, range(base, stop), ", but has not claimed byte ", $sformatf("%h", addr_t'(at)),
                                                 mode == SHARE ? string'("") : mode_name(mode)});
+                stop_();
                 return;
             end
         end

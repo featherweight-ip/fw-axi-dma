@@ -2,8 +2,9 @@
 // in the shared memory object (model/mem_if.sv), after the time that such a copy takes there; the AXI channels carry nothing. A library of its own;
 // a `config` chooses it with `cell` or `instance .. use accel.copy_channel` (checks/csw/pick.py). For Verilator only.
 // The object is the instance `shared` in a module above, as for model/object/ram.sv; the memories must be on it too (`memory=object`).
-// It claims source and destination from the `done` before (or the start of the job, if later) until just before `done`, so whoever touches them in
-// between is reported. Jobs overlap in time as in the detailed channel, but the claims of two jobs of one channel do not.
+// It claims source and destination from the clock in which it takes the job until just before `done`, so whoever touches them in between is
+// reported. It takes a job while up to shared.ROOM others are under way; one that still waits in the channel `job` is not claimed yet.
+// A job whose source an earlier job of the same channel has yet to write is reported too: the detailed channel would read it too early.
 // Not for jobs that fail in the detailed channel (an end outside the memory): the object reports them and the run stops, so `error` is always 0.
 // The same goes for a source and a destination that overlap. Run such jobs with the detailed channel.
 module copy_channel
@@ -29,8 +30,8 @@ module copy_channel
     int who;    // our number in the object
     initial who = shared.enter($sformatf("%m"));
 
-    // Two processes, so that the jobs overlap as in the detailed channel: the first one takes a job and lets the object count the time of its
-    // reads, the second one does the job when its time is over. At most shared.ROOM jobs are under way.
+    // Three processes, so that the jobs overlap as in the detailed channel: the first one takes a job and claims its bytes, the second one lets the
+    // object count the time of its reads, the third one does the job when its time is over. At most shared.ROOM jobs are under way, and one waits.
     localparam int MOST = 16;
     typedef struct packed {
         copy_job_t j;
@@ -43,15 +44,28 @@ module copy_channel
 
     always begin : take_jobs
         ent_t      e;
-        bit [63:0] t;
         static int i;                   // like `taken`, but without the delay of a nonblocking assignment
 
         job.get(e.j);
         e.src = e.j.src & ~LOW;
         e.dst = e.j.dst & ~LOW;
+        if (e.j.len != 0) begin             // the destination first: so a source that overlaps it, or that of an earlier job, is reported
+            shared.claim(who, e.dst, 33'(e.j.len), mem_pkg::EXCLUSIVE);
+            shared.claim(who, e.src, 33'(e.j.len), mem_pkg::SHARE);
+        end
         while (i - finished >= shared.ROOM) @(posedge clk);
         ents[i % MOST] <= e;
-        taken <= i + 1;
+        i = i + 1;
+        taken <= i;
+    end
+
+    always begin : time_jobs
+        ent_t      e;
+        bit [63:0] t;
+        static int i;
+
+        while (taken == i) @(posedge clk);
+        e = ents[i % MOST];
         t = shared.now;
         if (e.j.len != 0) shared.move(who, e.dst, e.src, 33'(e.j.len), t);
         over[i % MOST] <= t;
@@ -67,8 +81,6 @@ module copy_channel
         while (taken == i) @(posedge clk);
         e = ents[i % MOST];
         if (e.j.len != 0) begin
-            shared.claim(who, e.src, 33'(e.j.len), mem_pkg::SHARE);
-            shared.claim(who, e.dst, 33'(e.j.len), mem_pkg::EXCLUSIVE);
             while (timed == i) @(posedge clk);
             shared.until_(over[i % MOST]);
             shared.copy(who, e.dst, e.src, 33'(e.j.len));
