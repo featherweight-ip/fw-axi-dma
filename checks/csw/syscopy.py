@@ -216,7 +216,8 @@ ENGINES.update({"copy" + (f"{n}m{m}" if m > 1 else str(n) if n > 1 else ""): dic
     mutants={**(SHARED_MUTANTS if n > 1 else {}), **(SPLIT_MUTANTS if m > 1 else {})} or MUTANTS,
     pform_mutants=SPLIT_MUTANTS if m > 1 else SHARED_MUTANTS if n > 1 else PFORM_MUTANTS,       # those of the control are caught with one channel
     orig_mutants=ORIG_MUTANTS,
-    beats=[*(f"{c}{k}{e}" for k in range(n) for c, e in (("ch", ".data"), ("r[", "]"), ("w[", "]"), ("req_w[", "]"))), *(f"{x}_{c}" for x in names(m) for c in "rw")],
+    beats=[*(f"{c}{k}{e}" for k in range(n) for c, e in (("ch", ".data"), ("r[", "]"), ("w[", "]"), ("req_w[", "]"))), *(f"{x}_{c}" for x in names(m) for c in "rw"),
+           *(f"{c}{i}[{k}]" for i in range(m) if m > 1 for k in range(n) for c in "rw")],     # between splitters and arbiters
     mixed=[f"{x}_w" for x in names(m)] if n > 1 else [],       # its beats have no number of the channel
     files=["rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv",
            "pform/rd_addr.sv", "gform/rd_cmd_chan.sv", "pform/rd_data.sv", "pform/wr_eng.sv", "gform/wr_sts_chan.sv", "pform/wr_sts.sv",
