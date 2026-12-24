@@ -9,6 +9,7 @@ from pform import AW, ENGINES, LIB, items, pack, split, transfers
 
 MEM = 1 << 16       # bytes of each memory, the first at address 0 (`MEM_AW` of ram); outside, reads give 0 and nothing is stored
 HALF = MEM // 2
+BLOCK = 4096        # bytes of a job in the input `blocks`
 JOB = (AW, AW, 20, 8)       # copy_job_t: src, dst, len, tag
 
 
@@ -83,12 +84,21 @@ def stimulus(channels, mems=1):
             dst = k * MEM + (k & 1) * HALF + ch * part + rng.randint(0, part - size)
             yield pack(*zip((src, dst, size, rng.getrandbits(8)), JOB))
 
-    def f(rng, dw, unal, n=max(200 // channels, 60) if mems == 1 else max(400 // channels, 100), big=mems == 1 or channels == 1, sizes=None):
+    def blocks(rng, n, ch):
+        """Whole 4 KB blocks at 4 KB addresses, each channel always from one memory to the next."""
+        m, k = ch % mems, (ch + 1) % mems
+        for _ in range(n):
+            src = m * MEM + (not m & 1) * HALF + rng.randrange(0, HALF, BLOCK)
+            dst = k * MEM + (HALF + (channels - 1 - ch) * part if k & 1 else ch * part) + rng.randrange(0, part, BLOCK)
+            yield pack(*zip((src, dst, BLOCK, rng.getrandbits(8)), JOB))
+
+    def f(rng, dw, unal, n=max(200 // channels, 60) if mems == 1 else max(400 // channels, 100), big=mems == 1 or channels == 1, sizes=None, even=False):
         """The jobs of each channel, and what the memory holds. Several channels at several memories: no 590 KB job, in which channel 0
         would run alone most of the time, but more jobs, so that all pairs of memories are in use at the same time.
-        With ``sizes`` all jobs have between so many bytes and are inside the memories (for `speed.py`)."""
+        With ``sizes`` all jobs have between so many bytes and are inside the memories (for `speed.py`).
+        With ``even`` they are `blocks`."""
         return {**{m: [rng.getrandbits(dw) for _ in range(MEM * 8 // dw)] for m in memories(mems)},
-                **{f"job{ch}": list(within(rng, n, sizes, ch)) if sizes else list(jobs(rng, dw, unal, n, big and not ch, ch)) for ch in range(channels)}}
+                **{f"job{ch}": list(blocks(rng, n, ch)) if even else list(within(rng, n, sizes, ch)) if sizes else list(jobs(rng, dw, unal, n, big and not ch, ch)) for ch in range(channels)}}
     return f
 
 
@@ -220,7 +230,7 @@ ORIG_MUTANTS = {
 # made for a channel without a buffer on that side (as in `rd_eng_top`), and here every channel has both buffers.
 ENGINES.update({"copy" + (f"{n}m{m}" if m > 1 else str(n) if n > 1 else ""): dict(
     top="copy_sys", defines={f"CH{n}": 1, f"MEM{m}": 1}, stimulus=stimulus(n, m), contents=contents(n, m), memories=memories(m), claims=claims(n, m), inside=inside(n, m), channels=n, count=count(n),
-    speed={"long": dict(n=128 // n, sizes=(HALF // n // 2, HALF // n)), "short": dict(n=4000 // n, sizes=(1, 700))},      # for `speed.py`
+    speed={"long": dict(n=128 // n, sizes=(HALF // n // 2, HALF // n)), "short": dict(n=4000 // n, sizes=(1, 700)), "blocks": dict(n=128 // n, even=True)},      # for `speed.py`
     mutants={**(SHARED_MUTANTS if n > 1 else {}), **(SPLIT_MUTANTS if m > 1 else {})} or MUTANTS,
     pform_mutants=SPLIT_MUTANTS if m > 1 else SHARED_MUTANTS if n > 1 else PFORM_MUTANTS,       # those of the control are caught with one channel
     orig_mutants=ORIG_MUTANTS,

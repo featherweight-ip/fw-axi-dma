@@ -26,6 +26,7 @@ The check prints which loops became runs.
 `speed.py` measures how fast both forms run, as C and in Verilator at full optimization, beside verilog-axi's engine, on the same
 input and with the cost of the bench on its own. `--buf 2` gives the G-form a beat in every clock. `c-pr` is the P-form C in runs on rt-core, `c-gpr` the P-form
 in runs without it, the way it stands beside arbiters. It also takes the copy systems (`copy2-32`), where statuses and, in C, memories are checked.
+There `--pause 5000` lets each channel wait so many clocks between its jobs, and `--inputs blocks` gives the jobs of `bench/sizing`; `pure.py` has both options too.
 
 `system.py` does the same per clock for two read engines that share one memory (`model/system/rd_sys2.sv`), with the clock comparison of
 `gform.py`. C and RTL come from one source, so it also computes what each channel must deliver from the descriptors and the memory
@@ -66,6 +67,8 @@ python checks/csw/system.py --seed 1 --runs --mutants   # the C that does many c
 python checks/csw/speed.py sys-32 --only rtl-g c-g c-gr --buf 2 --parts   # speed, and which module takes the time; 10 s
 python checks/csw/speed.py copy2-32 --only rtl-g c-g c-gr c-gpr --buf 2   # speed of the whole copy subsystem; 20 s
 python checks/csw/pure.py   # the same C against the unmodified verilog-axi DMAs and crossbar; builds nothing, see its first lines; 15 s
+bash bench/sizing/run.sh rtl "8 4 32 5000"; python checks/csw/speed.py copy8m4-32 --buf 2 --copies 1 --only rtl-g c-gpr --pause 5000 --inputs blocks   # builds for the next line; 100 s
+python checks/csw/pure.py copy8m4-32 --pause 5000 --inputs blocks --only c-gpr rtl-g   # with idle channels; 12 s
 ```
 
 `timing.py` measures how far the time of the accelerator (`system.py --pick accel,memory=object`) is from the detailed copy channel, by size of the job:

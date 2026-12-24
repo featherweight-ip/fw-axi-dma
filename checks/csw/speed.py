@@ -29,6 +29,12 @@ The object in Verilator has the bandwidth of our engines with `--buf 1` (`WORD` 
 and written. All jobs are inside the memories; in `long` they have between a half and all of the part of the memory that a channel writes
 (16 KB with two channels), in `short` up to 700 bytes. The statuses and the memories are checked against the jobs.
 
+`--pause N` (copy systems): a channel gets its next job N clocks after the `done` of the one before, and its first after N clocks and 7 more for each
+channel before it, much as in `bench/sizing/top.sv`. So one job of a channel is under way at a time. Verilator simulates all clocks of the pause.
+The C in runs has no clocks: when nothing moves any more, its driver goes to the end of the next pause. Its jobs take no time there, so they
+never overlap those of other channels, unless the pause ends of two channels are the same. `c-g` goes there too, but counts the clocks, and must have those of `rtl-g`.
+`--inputs blocks`: 4 KB blocks, aligned, each channel from memory k to k + 1, as in `bench/sizing`.
+
 Output: `rundir/csw/speed/`. Verilated programs are kept until their sources change."""
 import argparse
 import hashlib
@@ -152,8 +158,8 @@ template <bool LEARN, class D> static long loop(D &d, long left) {{
         int moved = 0;
 {move}
         d.clk = 1; d.eval(); n++;
-{next}
-        if (LEARN) {{ idle = moved ? 0 : idle + 1; if (idle == 40000) break; }}
+{next}{wake}
+        if (LEARN) {{ idle = moved ? 0 : idle + 1; if (idle == {quiet}) break; }}
         else {{ left -= moved; if (!left) break; if (n > 100000000) die("the model hangs"); }}
     }}
     return n; }}
@@ -166,6 +172,38 @@ static void learn() {{ loop<true>(*dut, 0); }}
 static long pass(long total) {{ return loop<false>(*dut, total); }}
 static void bench(long total) {{ loop<false>(empty, total); }}
 """
+
+
+# ---- pauses: `lim` jobs of a channel may go in, `seen` are done, the next one may go in at clock `due`
+
+def pairs(design):
+    """The jobs of each channel and their `done`, as numbers of channels: {k of job<n>: k of done<n>}."""
+    num = {c.name: k for k, c in enumerate(design.channels)}
+    return {k: num["done" + n[3:]] for n, k in num.items() if re.fullmatch(r"job\d+", n)}
+
+
+def limit(k, jobs):
+    return f"lim_{k}" if k in jobs else f"n_{k}"
+
+
+def pause_state(jobs):
+    return "".join(f"static long lim_{k}, seen_{k}, due_{k};\n" for k in jobs)
+
+
+def pause_first(jobs, pause):
+    return [f"    lim_{k} = seen_{k} = 0; due_{k} = {pause + 7 * i};" for i, k in enumerate(jobs)]
+
+
+def pause_wake(jobs, pause, clock, then=""):
+    """After each clock: a pause begins with each `done`, and at its end one more job may go in."""
+    return [f"        if (i_{d} != seen_{k}) {{ seen_{k} = i_{d}; due_{k} = {clock} + {pause}; }}\n"
+            f"        if (lim_{k} == seen_{k} && lim_{k} < n_{k} && {clock} >= due_{k}) {{ lim_{k}++; {then}}}" for k, d in jobs.items()]
+
+
+def pause_skip(jobs, clock):
+    """When nothing moves: go on to the end of the pause that ends first."""
+    ends = "\n".join(f"            if (lim_{k} == seen_{k} && lim_{k} < n_{k} && due_{k} < next) next = due_{k};" for k in jobs)
+    return f"        if (!more && !moved) {{\n            long next = 1L << 62;\n{ends}\n            if (next < 1L << 62 && next > {clock}) {clock} = next; }}"
 
 
 def original(eng, unal):
@@ -200,8 +238,9 @@ def accelerated(name, design):
     return src, ["main.cpp", *pick.arguments(here, [here / f.name for f in shared], libs)]
 
 
-def rtl_main(eng, design):
-    top, conv, pins, empty, first, move, nxt, ready, chan = eng["top"], [], [], [], [], [], [], [], ""
+def rtl_main(eng, design, pause=0):
+    jobs = pairs(design) if pause else {}
+    top, conv, pins, empty, first, move, nxt, ready, offer, chan = eng["top"], [], [], [], [], [], [], [], [], ""
     for k, c in enumerate(design.channels):
         if not (c.producer.is_pins or c.consumer.is_pins):
             continue
@@ -213,20 +252,25 @@ def rtl_main(eng, design):
         first.append(f"    i_{k} = 0;")
         if c.producer.is_pins:
             empty.append(f"{r} = 1;")
-            first.append(f"    d.{v} = n_{k} > 0; if (n_{k}) d.{x} = v_{k}[0];")
+            first.append(f"    d.{v} = 0;" if k in jobs else f"    d.{v} = n_{k} > 0; if (n_{k}) d.{x} = v_{k}[0];")
             move.append(f"        bool x_{k} = d.{v} & d.{r}; moved += x_{k};")
-            nxt.append(f"        if (x_{k}) {{ if (++i_{k} < n_{k}) d.{x} = v_{k}[i_{k}]; else d.{v} = 0; }}")
+            nxt.append(f"        if (x_{k}) {{ if (++i_{k} < {limit(k, jobs)}) d.{x} = v_{k}[i_{k}]; else d.{v} = 0; }}")
+            if k in jobs:
+                offer.append(f"        if (!d.{v} && i_{k} < lim_{k}) {{ d.{x} = v_{k}[i_{k}]; d.{v} = 1; }}")
         else:
-            empty.append(f"{v} = i_{k} < n_{k};")
+            job = next((j for j, done in jobs.items() if done == k), None)
+            empty.append(f"{v} = i_{k} < {f'n_{k}' if job is None else f'i_{job}'};")
             ready.append(f"    d.{r} = 1;")
             move.append(f'        if (d.{v}) {{ if (LEARN && i_{k} >= max_{k}) die("too many items"); v_{k}[i_{k}++] = d.{x}; moved++; }}')
-    return (f'#include <type_traits>\n#include "V{top}.h"\ndouble sc_time_stamp() {{ return 0; }}\n' + COMMON + chan
-            + RTL_LOOP.format(top=top, **{n: "\n".join(t) for n, t in dict(conv=conv, first=first, move=move, next=nxt, ready=ready).items()},
+    first += pause_first(jobs, pause)
+    wake = "".join("\n" + x for x in [*pause_wake(jobs, pause, "n"), *offer])
+    return (f'#include <type_traits>\n#include "V{top}.h"\ndouble sc_time_stamp() {{ return 0; }}\n' + COMMON + chan + pause_state(jobs)
+            + RTL_LOOP.format(top=top, wake=wake, quiet=40000 + pause, **{n: "\n".join(t) for n, t in dict(conv=conv, first=first, move=move, next=nxt, ready=ready).items()},
                               pins=" ".join(pins), empty=" ".join(empty))
             + main_text(design, end="    dut->final();\n" if eng.get("memories") else ""))
 
 
-def build_rtl(name, kind, design, buf):
+def build_rtl(name, kind, design, buf, pause=0):
     eng, dw, unal = config(name)
     alone, files = kind == "orig" and not eng.get("beats"), None
     if kind == "rtl-a":
@@ -238,13 +282,13 @@ def build_rtl(name, kind, design, buf):
         for m in eng.get("memories", ()):
             f = eng["top"] + ".sv"
             src[f] = src[f].replace("endmodule", f'    initial $readmemh("{m}.in", {m});\n    final $writememh("{m}.{kind}", {m});\nendmodule')
-    src["main.cpp"] = rtl_main(eng, design)
+    src["main.cpp"] = rtl_main(eng, design, pause)
     # the options of bench/sizing/run.sh
     cmd = ["verilator", "--cc", "--exe", "--build", "-j", "1", "-O3", "--x-assign", "fast", "--x-initial", "fast", "--no-assert", "--no-timing" if alone else "--timing",
            "-Wno-fatal", "-Wno-lint", "-Wno-style", "-Wno-MULTIDRIVEN", "-CFLAGS", "-O3", "-MAKEFLAGS", "OPT_FAST=-O3",
            *(["--prefix", "V" + eng["top"]] if files else ["--top-module", eng["top"]]), *(f"-D{k}={v}" for k, v in {**defines(eng, dw, unal), "RV_BUF": buf}.items()), "--Mdir", "obj", "-o", "../m", *(files or src)]
     ver = subprocess.run(["verilator", "--version"], capture_output=True, text=True, check=True).stdout
-    d = OUT / f"{name}-{kind}-{hashlib.sha256(repr((ver, cmd, src)).encode()).hexdigest()[:12]}"
+    d = OUT / f"{name}-{kind}-{f'pause{pause}-' if pause else ''}{hashlib.sha256(repr((ver, cmd, src)).encode()).hexdigest()[:12]}"
     if not (d / "ok").exists():
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True)
@@ -278,8 +322,8 @@ static inline __attribute__((always_inline)) long loop(const int LEARN, long lef
         int moved = 0;
 {pins}
         if (more) more = eng_edge(&t);
-        n++;
-        if (LEARN) {{ idle = moved ? 0 : idle + 1; if (idle == 40000) break; }}
+        n++;{wake}
+        if (LEARN) {{ idle = moved ? 0 : idle + 1; if (idle == {quiet}) break; }}
         else {{ left -= moved; if (!left) break; if (n > 100000000) die("the model hangs"); }}
     }}
     return n; }}
@@ -291,23 +335,23 @@ GR_LOOP = """{object}
 static eng_t t;
 static void begin(void) {{ eng_init(&t);{fill} }}
 static inline __attribute__((always_inline)) long loop(const int LEARN) {{
-    (void)LEARN;
+    (void)LEARN;{clock}
 {first}
     for (int more = 1, moved = 1; more || moved; ) {{
         moved = 0;
 {pins}
         {tick}more = eng_run(&t);
-{drains}
-    }}
+{drains}{wake}
+    }}{passed}
     return 0; }}
 static void learn(void) {{ loop(1); }}
 static long pass(long total) {{ (void)total; return loop(0); }}
 """
 # `s`: items side by side in the ring
-GR_FEED = """        for (uint32_t s; i_{k} < n_{k} && (s = {c}_places({x})); ) {{
+GR_FEED = """        for (uint32_t s; i_{k} < {n} && (s = {c}_places({x})); ) {{
             uint32_t e = sizeof(({x})->q) / sizeof(T_{k}), w = ({x})->put & (e - 1);
             if (s > e - w) s = e - w;
-            if (s > n_{k} - i_{k}) s = n_{k} - i_{k};
+            if (s > {n} - i_{k}) s = {n} - i_{k};
             memcpy(&({x})->q[w], &v_{k}[i_{k}], s * sizeof(T_{k})); i_{k} += s; {c}_pushed({x}, s); moved = 1; }}"""
 GR_DRAIN = """        for (uint32_t s; (s = {c}_items({x})); ) {{
             uint32_t e = sizeof(({x})->q) / sizeof(T_{k}), w = ({x})->get & (e - 1);
@@ -355,8 +399,9 @@ static void learn(void) {{ learning = 1; pass(0); learning = 0; }}
 """
 
 
-def c_main(kind, design):
+def c_main(kind, design, pause=0):
     """The generated C with its driver."""
+    jobs = pairs(design) if pause else {}
     types, chan, bare, body = design.prog.types, "", [], ""
     ends = [(k, c, design.ctype[c.name]) for k, c in enumerate(design.channels) if c.producer.is_pins or c.consumer.is_pins]
     for k, ch, c in ends:
@@ -367,6 +412,8 @@ def c_main(kind, design):
         bare.append(f"    for (long i = 0; i < n_{k}; i++) {{ static T_{k} x; " + (f"x = v_{k}[i];" if ch.producer.is_pins else f"v_{k}[i] = x;")
                     + ' asm volatile("" :: "m"(x) : "memory"); }')
     first = [f"    i_{k} = 0;" for k, _, _ in ends]
+    first += pause_first(jobs, pause)
+    chan += pause_state(jobs)
     in_object = getattr(design, "in_object", False)
     memories = [(m, f"ram.w[{i}]" if in_object else f"t.m_{m}") for i, m in enumerate(getattr(design, "memories", ()))]
     fill, shared = "".join(f' FILL({x}, "{m}.in");' for m, x in memories), ""
@@ -377,14 +424,18 @@ def c_main(kind, design):
         pins = []
         for k, ch, c in ends:
             x, f = f"&t.c_{c_ident(ch.name)}", c.c_name
-            pins.append(f"        if (i_{k} < n_{k} && {f}_room({x})) {{ {f}_load({x}, v_{k}[i_{k}++]); more = 1; moved++; }}" if ch.producer.is_pins else
+            pins.append(f"        if (i_{k} < {limit(k, jobs)} && {f}_room({x})) {{ {f}_load({x}, v_{k}[i_{k}++]); more = 1; moved++; }}" if ch.producer.is_pins else
                         f'        if ({f}_has({x})) {{ if (LEARN && i_{k} >= max_{k}) die("too many items"); v_{k}[i_{k}++] = *{f}_item({x}); '
                         f"{f}_pop({x}); more = 1; moved++; }}")
-        body = G_LOOP.format(fill=fill, first="\n".join(first), pins="\n".join(pins))
+        body = G_LOOP.format(fill=fill, first="\n".join(first), pins="\n".join(pins), quiet=40000 + pause,
+                             wake="".join("\n" + x for x in [pause_skip(jobs, "n"), *pause_wake(jobs, pause, "n")]) if jobs else "")
     elif kind in ("c-gr", "c-gpr", "c-a"):
-        feeds, drains = ([text.format(k=k, c=c.c_name, x=f"&t.c_{c_ident(ch.name)}") for k, ch, c in ends if ch.producer.is_pins == way]
+        feeds, drains = ([text.format(k=k, c=c.c_name, x=f"&t.c_{c_ident(ch.name)}", n=limit(k, jobs)) for k, ch, c in ends if ch.producer.is_pins == way]
                          for text, way in ((GR_FEED, True), (GR_DRAIN, False)))
-        body = GR_LOOP.format(object=shared, tick="shared.now++; " if in_object else "", fill=fill, first="\n".join(first), pins="\n".join(feeds), drains="\n".join(drains))
+        body = GR_LOOP.format(object=shared, tick="shared.now++; " if in_object else "", fill=fill, first="\n".join(first), pins="\n".join(feeds), drains="\n".join(drains),
+                              clock="\n    long clock = 0;" if jobs else "",
+                              wake="".join("\n" + x for x in [pause_skip(jobs, "clock"), *pause_wake(jobs, pause, "clock", "moved = 1; ")]) if jobs else "",
+                              passed="".join(f'\n    if (clock < {pause} * n_{k}) die("a pause was left out");' for k in jobs))
     else:
         num, threads = {c.name: k for k, c in enumerate(design.channels)}, []
         body = ('#include "zsp_alloc.h"\nstatic zsp_alloc_t al; static zsp_timebase_t tb; static int learning;\n'
@@ -420,10 +471,10 @@ def show_parts(exe, d, kind):
     print(f"    parts of {kind}: " + ", ".join(f"{m} {t / total:.1%} ({t / n:.0f} ticks/call)" for m, t, n in rows))
 
 
-def build_c(name, kind, design, parts=False):
-    d = OUT / f"{name}-{kind}{'-parts' if parts else ''}"
+def build_c(name, kind, design, parts=False, pause=0):
+    d = OUT / f"{name}-{kind}{f'-pause{pause}' if pause else ''}{'-parts' if parts else ''}"
     d.mkdir(parents=True, exist_ok=True)
-    text = c_main(kind, design)
+    text = c_main(kind, design, pause)
     (d / "m.c").write_text(timed(text) if parts else text)
     run = SHARE if kind in ("c-g", "c-gr", "c-gpr", "c-a") else ["-I", rt.include_dir(), *map(str, rt.source_files())]
     r = subprocess.run(["gcc", "-O3", "-Wall", "-Wno-unused-function", "m.c", *run, "-o", "m", "-lm"], cwd=d, capture_output=True, text=True)
@@ -436,8 +487,8 @@ def build_c(name, kind, design, parts=False):
 # ---- measuring
 
 def build(job):
-    name, kind, designs, buf = job
-    return build_c(name, kind, designs[kind]) if kind[0] == "c" else build_rtl(name, kind, designs["c-g"], buf)
+    name, kind, designs, buf, pause = job
+    return build_c(name, kind, designs[kind], pause=pause) if kind[0] == "c" else build_rtl(name, kind, designs["c-g"], buf, pause)
 
 
 def wrong_versions(name, said):
@@ -479,10 +530,16 @@ def main():
     ap.add_argument("--ms", type=int, default=60, help="how long each copy repeats the input")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--parts", action="store_true", help="also show how the time of c-gr and c-gpr is divided among the modules")
+    ap.add_argument("--inputs", nargs="+", default=list(INPUTS), choices=[*INPUTS, "blocks"], help="blocks: copy systems only")
+    ap.add_argument("--pause", type=int, default=0, metavar="N", help="clocks between the done of a job and the next job of the channel (copy systems)")
     a = ap.parse_args()
     known = [*CONFIGS, *system.CONFIGS, *system.COPY, *system.MANY]
     if set(a.configs) - {*known}:
         ap.error(f"configurations: {' '.join(known)}")
+    if (a.pause or "blocks" in a.inputs) and {*a.configs} - {*system.COPY, *system.MANY}:
+        ap.error("--pause and --inputs blocks need a copy system")
+    if a.pause < 0:
+        ap.error("--pause is a number of clocks")
     designs = {}
     for c in a.configs:
         if config(c)[0].get("beats"):
@@ -500,12 +557,13 @@ def main():
         copy = {*system.COPY, *system.MANY}
         only = {c: [k for k in a.only if k in designs[c] or k == "rtl-g" or "c-p" in designs[c] and k[-2:] != "-a" or c in copy and k in ("orig", "rtl-a")] for c in a.configs}
         jobs = [(c, k) for c in a.configs for k in only[c]]
-        exes = dict(zip(jobs, ex.map(lambda j: build((*j, designs[j[0]], a.buf)), jobs)))
-        timers = {(c, k): build_c(c, k, designs[c][k], True) for c in a.configs for k in ("c-gr", "c-gpr") if k in only[c]} if a.parts else {}
+        exes = dict(zip(jobs, ex.map(lambda j: build((*j, designs[j[0]], a.buf, a.pause)), jobs)))
+        timers = {(c, k): build_c(c, k, designs[c][k], True, a.pause) for c in a.configs for k in ("c-gr", "c-gpr") if k in only[c]} if a.parts else {}
     failed = False
     for c in a.configs:
         eng, dw, unal = config(c)
-        for inp, how in eng.get("speed", INPUTS).items():
+        for inp in a.inputs:
+            how = eng.get("speed", INPUTS)[inp]
             d = OUT / f"{c}-in-{inp}"
             shutil.rmtree(d, ignore_errors=True)
             d.mkdir()
@@ -513,7 +571,7 @@ def main():
             for n, v in stim.items():
                 (d / f"{n}.in").write_text("".join(f"{i:x}\n" for i in v))
             beats = eng["count"](stim, dw) if "count" in eng else max(map(len, stim.values()))
-            print(f"\n{c}, {inp}: {sum(len(v) for n, v in stim.items() if n.startswith(('desc', 'job')))} transfers, {beats} beats\n{'':8}{'ns/beat':>16}{'bench':>7}{'net':>7}{'ns/clock':>10}{'clocks/beat':>13}")
+            print(f"\n{c}, {inp}: {sum(len(v) for n, v in stim.items() if n.startswith(('desc', 'job')))} transfers, {beats} beats{f', each job {a.pause} clocks after the one before' if a.pause else ''}\n{'':8}{'ns/beat':>16}{'bench':>7}{'net':>7}{'ns/clock':>10}{'clocks/beat':>13}")
             outs, clocks = {}, {}
             for k in only[c]:
                 best, worst, bare, clocks[k] = measure(c, exes[c, k], k, d, a.copies, a.ms)
@@ -539,6 +597,11 @@ def main():
                         i = next((i for i, (x, y) in enumerate(zip(v, outs[ref][n])) if x != y), min(len(v), len(outs[ref][n])))
                         print(f"    DIFFERENT: {n}: {k} has {len(v)} items, {ref} {len(outs[ref][n])}; first difference at item {i}")
                         failed = True
+            waits = a.pause * max(len(v) for n, v in stim.items() if n.startswith(("desc", "job")))
+            for k, n in clocks.items():
+                if n and n < waits:
+                    print(f"    WRONG: {k}: {n} clocks, but the pauses of one channel alone are {waits}")
+                    failed = True
             if {"c-g", "rtl-g"} <= set(clocks) and clocks["c-g"] != clocks["rtl-g"]:
                 print(f"    DIFFERENT: c-g needs {clocks['c-g']} clocks, rtl-g {clocks['rtl-g']}")
                 failed = True
