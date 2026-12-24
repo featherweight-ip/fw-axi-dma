@@ -21,6 +21,7 @@ VERSIONS = {"gform": "our engines, G-form", "pform": "our engines, P-form", "ori
 # Not of one channel. A part that is missing here gets into the libraries, and `wrong` reports it: it is outside the channels.
 SHARED = {"rv_if", "ar_arb", "aw_arb", "burst_hold", "r_route", "ram", "rd_split", "wr_split", "copy_sys"}
 OBJECT = Path(__file__).resolve().parents[2] / "model/object/ram.sv"
+MEM_IF = OBJECT.parents[1] / "mem_if.sv"
 ACCEL = sorted((Path(__file__).resolve().parents[2] / "model/accel").glob("*.sv"))
 # Wrong rules, planted in the config: (pattern, new text). They apply where channel 0 has another version than the others.
 WRONG = {
@@ -124,13 +125,24 @@ def arguments(d, shared, libs):
     return [*args, "-work", "work", *(str(f) for f in shared if f not in first), str(d / "tb.sv"), str(d / "pick.sv"), "--top", "pick"]
 
 
-def compilation(files, versions, top, head, edit=None):
+def compilation(files, versions, top, head, edit=None, memory=""):
     """The design read by the front end's parser through libraries, with the config as the top: (compilation, what must live as long as it, errors).
-    ``files``: as for `copies`; ``head``: text before each file, as the defines; ``edit``: a wrong rule, (pattern, new text)."""
-    rules = config(versions, top, top)
+    ``files``: as for `copies`; ``head``: text before each file, as the defines; ``edit``: a planted bug, (file, pattern, new text), where the file is
+    `pick.sv` or one of a library, as in `Choice.planted`. ``memory``: the instance `shared` of `mem_if`, for `memory=object`. The parts call it by that name,
+    so it must be above them: the design is then `dut` in a module `tb`."""
+    rules = config(versions) if memory else config(versions, top, top)
+    texts = copies(files, says=False)
+    if memory:
+        texts["object"] = copies({"object": [OBJECT]}, says=False, shared=True)["object"]
     if edit:
-        rules, n = re.subn(*edit, rules, count=1, flags=re.S)
+        where, *change = edit
+        lib, _, name = where.rpartition("/")
+        text, n = re.subn(*change, texts[lib][name] if lib else rules, count=1, flags=re.S)
         assert n == 1, f"no place for {edit}"
+        if lib:
+            texts[lib][name] = text
+        else:
+            rules = text
     options = pyslang.ast.CompilationOptions()
     options.topModules = {"pick"}
     options.defaultTimeScale = pyslang.TimeScale.fromString("1ns/1ps")      # only the original's files have one, and slang wants all or none
@@ -138,7 +150,10 @@ def compilation(files, versions, top, head, edit=None):
     loader = pyslang.driver.SourceLoader(sm)
     with tempfile.TemporaryDirectory() as d:        # a library can only be read from files
         work = {f.name: f'`line 1 "{f}" 0\n{f.read_text()}' for f in files[versions[0]] if is_shared(f)}
-        for lib, texts in {**copies(files, says=False), "work": work}.items():
+        if memory:
+            work = {MEM_IF.name: f'`line 1 "{MEM_IF}" 0\n{MEM_IF.read_text()}', **work,
+                    "tb.sv": f"module tb;\n  bit clk, rst;\n  {memory}\n  {top} dut (.clk(clk), .rst(rst));\nendmodule\n"}
+        for lib, texts in {**texts, "work": work}.items():
             (Path(d) / lib).mkdir()
             for n, t in texts.items():
                 (Path(d) / lib / n).write_text(head + t)
@@ -156,11 +171,11 @@ def compilation(files, versions, top, head, edit=None):
 
 
 def chosen(top):
-    """The instances in the channels below ``top``, elaborated, in the words of the simulator, for `wrong`."""
+    """The instances in the channels below ``top``, and the memories on the object, elaborated, in the words of the simulator, for `wrong`."""
     out = []
 
     def visit(m):
-        if m.kind == pyslang.ast.SymbolKind.Instance and m.definition.name not in SHARED:
+        if m.kind == pyslang.ast.SymbolKind.Instance and (m.definition.name not in SHARED or m.definition.sourceLibrary.name == "object"):
             path = m.hierarchicalPath[len(top.hierarchicalPath):]
             out.append(f"version tb.dut{path} {m.definition.sourceLibrary.name}.{m.definition.name}")
 

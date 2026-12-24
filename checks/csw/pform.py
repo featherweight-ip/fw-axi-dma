@@ -281,30 +281,37 @@ class Design:
     """An engine of one configuration, read by the front end."""
     form = "pform"
     versions = None                             # of the channels of a copy system (`pick.py`)
+    has_object = False                          # the program has the shared memory object, for versions with `memory=object`
 
     def __init__(self, name, edit=None, room=0, versions=None, **more):
         """``edit``: a planted bug; ``room``: how many items the channels of the beats hold at least; ``versions``: for each channel of a copy system,
         chosen by a `config`; ``more``: further defines."""
+        self.name = name
         self.room, self.versions = room, versions
         eng, dw, unal = config(name)
+        in_object, accel = (bool(versions) and x for x in (getattr(versions, "memory", "") == "object", "accel" in (versions or ())))
+        if in_object and not self.has_object:
+            raise SystemExit(f"{type(self).__name__} has no shared memory object")
         head = "".join(f"`define {k} {v}\n" for k, v in {**defines(eng, dw, unal), **more}.items())
         self.keep = c, _ = self.chosen(eng, head, edit) if versions else self.plain(eng, head, edit)
-        top = next(t for t in c.getRoot().topInstances if t.name == eng["top"])
+        top = next(t for t in c.getRoot().topInstances if t.name == ("tb" if in_object else eng["top"]))
+        if in_object:
+            top = next(m for m in top.body if m.name == "dut")
         if versions:
             libs = pick.copies(libraries(eng, self.versions))
-            self.wrong_choice, self.seen = pick.wrong(pick.chosen(top), versions, libs, "the C")
+            self.wrong_choice, self.seen = pick.wrong(pick.chosen(top), versions, libs, "the C", [m.split(".")[0] for m in eng["memories"]])
         types = TypeMapper(SVToZuspecConfig(), ErrorReporter())
-        cm = ChannelMapper(types.map_type)
+        cm = ChannelMapper(types.map_type, simulation=accel)
         self.channels = cm.map(top)
         self.check(self.channels, cm)
         self.ports = {}                         # instance: {port: channel}
         for ch in self.channels:
             for e in (ch.producer, ch.consumer):
-                if not e.is_pins:
+                if not (e.is_pins or e.idle):
                     self.ports.setdefault(e.inst, {})[e.port] = ch.name
         comps = {}
         for name, m in cm.instances.items():
-            mm = ModuleMapper(types.map_type)
+            mm = ModuleMapper(types.map_type, inputs=accel)
             comps[name] = mm.map(m)
             self.check(comps[name], mm)
         self.generate(types.types, comps)
@@ -322,8 +329,9 @@ class Design:
         return c, sm
 
     def chosen(self, eng, head, edit):
+        memory = shared_object(eng, config(self.name)[1]) if self.versions.memory == "object" else ""
         c, keep, errs = pick.compilation(libraries(eng, self.versions), self.versions, eng["top"], head,
-                                       edit[1:] if edit and edit[0] == "pick.sv" else None)
+                                         edit if edit and (edit[0] == "pick.sv" or "/" in str(edit[0])) else None, memory)
         if errs:
             raise SystemExit("\n".join(errs))
         return c, keep
@@ -495,6 +503,11 @@ COUNT
   end"""
 
 
+def shared_object(eng, dw):
+    """The instance of the shared memory object, with a place for each memory of the engine's entry."""
+    return f"mem_if #(.AW({16 + (len(eng['memories']) - 1).bit_length()}), .DW({dw}), .PARTIES(32)) shared (.clk(clk));"
+
+
 def object_text(eng, dw, versions):
     """In the testbench: the shared memory object, filled and dumped as words like the arrays of `ram`, with the claims of the entry (`claims`).
     An accelerator claims for each job, so its channel gets none here. `+touch=..`: a processor that touches one word (`conflicts.py`)."""
@@ -504,7 +517,7 @@ def object_text(eng, dw, versions):
                        if versions[who:who + 1] != ["accel"])
     names = "".join(f'    shared.set_name({k}, "channel {k}");\n' for k in range(len(versions))) + f'    shared.set_name({len(versions)}, "the owner of the sources");\n'
     counts = "\n".join(f"    n_job[{k}] <= n_job[{k}] + int'(dut.job{k}.xfer); n_done[{k}] <= n_done[{k}] + int'(dut.done{k}.xfer);" for k in range(len(versions)))
-    return f"""  mem_if #(.AW({16 + (len(mems) - 1).bit_length()}), .DW({dw}), .PARTIES(32)) shared (.clk(clk));
+    return f"""  {shared_object(eng, dw)}
   bit [{dw - 1}:0] words [{words}];
   initial begin
 {names}{each('    $readmemh("{m}.in", words); store({i});')}
