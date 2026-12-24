@@ -72,7 +72,7 @@ this work uses the one in `zuspec-rt-core`.
 
 ## How large, and what to expect
 
-**This section is the estimate made before the work.** What came out is [below](#what-the-whole-subsystem-gains-measured).
+**This section is the estimate made before the work.** What came out is [below](#what-the-whole-subsystem-gains-measured), also [with idle channels](#with-idle-channels).
 
 Both sides copy 4 KB blocks between RAMs, with all channels always busy unless noted.
 
@@ -206,6 +206,7 @@ Verilog that one could have used instead.
 - One clock costs about 2.5 times as much (3.3 against 1.3 microseconds). The reason was not looked into. The engines are not it, since they are the same.
   Candidates are the `rv_if` channels, our arbiters and routers, and the build with `--timing`, which `rv_if` needs.
 - A clock moves fewer beats, 2.2 against 3.6. The jobs differ: ours go between random memories, so some memories idle; in the sizing bench every channel has its own pair.
+  With the jobs of the sizing bench ours moves 3.8 ([below](#with-idle-channels)).
 
 ### 1 to 8 channels
 
@@ -241,9 +242,31 @@ The gains are those of the P-form. Against the unmodified `verilog-axi` system (
   The extra room hid one planted bug, so the checks also run with less room.
 - **Accelerators in C have no time.** They need 0.03 to 9 ns per beat, about one `memcpy` per job. That is real copying, but no model of how long the DMA takes, so it is not a gain in this table.
 - **Accelerators in Verilator are not faster** than the detailed channels: the same time or up to 1.5 times more. The reason was not looked into.
-- **Not measured:** speed with stalls, with idle channels, and of mixes with accelerators.
+- **Not measured:** speed with stalls, and of mixes with accelerators.
 
 To repeat: `python checks/csw/speed.py copy8m4-32 --buf 2 --copies 2 --only orig rtl-g c-g c-gr c-gpr`; for `verilog-axi` `python checks/csw/pure.py` (its first lines say what to build before).
+
+### With idle channels
+
+8 x 4, 32 bits, the same jobs on both sides: 4 KB blocks, each channel from one memory to the next. "Paused": each channel waits 5000 clocks between its
+jobs. Medians in ns per beat; the programs took turns, twice 4 times, on a quiet host.
+
+| | unmodified `verilog-axi` | our source in Verilator | fast C (`c-gpr`) | gain over `verilog-axi` | gain over our source |
+|---|---|---|---|---|---|
+| always busy | 321 to 327 | 668 to 671 | 32 | 10 | 21 |
+| **paused** | 817 to 860 | 1957 to 1972 | 28 | **29 to 31** | **70** |
+| the sketch, paused | 890 (4.5 MB/s) | - | 6.6 (610 MB/s) | 135 | - |
+
+- **With channels that are often idle the goal of 20 is reached,** also against the unmodified `verilog-axi`. The generated C gets a little faster, the Verilog 2.5 to 3 times slower:
+  it simulates every clock of a pause.
+- **The sketch promised 135.** Its Verilog figure holds (4.7 to 4.9 MB/s now). What is missing is the speed of the C for each beat, as in the busy case.
+- **How the C pauses.** Fast C has no clocks. When nothing moves any more, the driver goes to the end of the next pause. So a job takes no time, and two channels
+  are never at work together; in Verilog 1.5 to 2 of the 8 are, on average. The bytes and statuses are the same and are checked; how the channels get in each other's way is not modelled.
+- **The gain depends on the length of the pause:** longer pauses cost Verilog more and the C nothing. 5000 clocks for blocks that take 1200 to 1700 is the sketch's choice, not a measurement of a real system.
+- **Even jobs explain the beats per clock.** With these blocks our subsystem moves 3.8 beats per clock, `verilog-axi` 3.6. So the 2.2 above came from jobs that choose memories at random.
+  Our jobs above also cost the C more: 42 to 47 ns per beat for long ones, 32 here.
+
+To repeat: the last two lines of the examples in `checks/csw/README.md`.
 
 ### Where the time goes
 
@@ -264,7 +287,7 @@ Profiles of 8 x 4, 32 bits, long jobs (`perf`, `speed.py --parts`). Nothing was 
 - **Channels between blocks (`rv_if`) take about 1.0 us of ours,** more than two thirds of a whole `verilog-axi` clock. 160 of them join the splitters to the arbiters. The rest of the difference is in the common
   clocked code, which was not divided further.
 - **Not the cause:** `--timing` (no scheduler function reaches 1 % of the time), `--flatten` (no faster), the depth of the buffers (`RV_BUF` 1: the same time per clock, but 1.8 times the clocks).
-- Our system also moves fewer beats per clock, 2.2 instead of 3.6. Our jobs choose memories at random and can collide, the sizing bench spreads them evenly. That this explains it all was not checked.
+- Our system also moves fewer beats per clock, 2.2 instead of 3.6. Our jobs choose memories at random and can collide, the sizing bench spreads them evenly. [With the same jobs](#with-idle-channels) ours moves 3.8.
 
 ## What is proved, what is only simulated, what is assumed
 
