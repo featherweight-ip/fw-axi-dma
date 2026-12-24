@@ -268,6 +268,20 @@ jobs. Medians in ns per beat; the programs took turns, twice 4 times, on a quiet
 
 To repeat: the last two lines of the examples in `checks/csw/README.md`.
 
+### Moving whole bursts in the generated C: tried, not built
+
+Could fast C reach 20 times with all channels busy if each shared block handed on a whole run of beats in one move? This was tried by hand in the generated
+C of the small system (2 channels, 2 memories, 32 bits), in all shared blocks that carry data. Memories and `done` stayed the same. Whole program, medians of 8 turns:
+
+| jobs | long | short | equal 4 KB blocks |
+|---|---|---|---|
+| times faster than the generated C | 1.28 | 1.15 | 1.57 |
+
+- **It is a best case for a generator.** Each block did all its work in one bulk round, and the memories had a fast path for full words besides.
+- **The engines do not get faster,** and they take about 30 % of the time here. The plan needed 2.7 times on long jobs.
+- **Estimated, not measured, for 8 x 4:** 10 to 16 times over the unmodified `verilog-axi` with equal jobs, 7.7 to 10 with long ones. The goal of 20 stays out of reach that way,
+  so the generator was not changed. Bursts as the item that the blocks pass on were not tried.
+
 ### Where the time goes
 
 Profiles of 8 x 4, 32 bits, long jobs (`perf`, `speed.py --parts`). Nothing was tuned.
