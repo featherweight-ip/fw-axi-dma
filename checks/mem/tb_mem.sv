@@ -30,6 +30,12 @@ module tb_mem;
         return int'($urandom % 32'(n));
     endfunction
 
+    // With +trace=FILE every call on `m` goes there with what it found, for the same calls in C (cmem.py).
+    int trace;
+    function automatic void log(input string op, input int who, input int a, input int b, input int size, input bit [DW-1:0] data, input bit [S-1:0] strb);
+        if (trace != 0) $fdisplay(trace, "%s %0d %0h %0h %0d %0h %0h %0d %0h %0h", op, who, a, b, size, data, strb, m.r_what, m.r_with, m.r_at);
+    endfunction
+
     // Compare the report of the last call: what, which other parties, lowest byte.
     function automatic void expect_(input string call, input int what, input bit [P-1:0] with_, input int at);
         if (int'(m.r_what) != what || (what != 0 && (int'(m.r_at) != at || m.r_with != with_))) begin
@@ -73,6 +79,7 @@ module tb_mem;
             if (op < 5 && live.size() < 12) begin
                 mode = rnd(2) == 1;
                 m.claim(who, 32'(base), 33'(size), mem_pkg::mode_t'(mode));
+                log("claim", who, base, int'(mode), size, '0, '0);
                 touch("claim", 1, who, base, size, mode, '1);
                 for (int a = base; a < base + size; a++) if (mode) ex[who][a]++; else sh[who][a]++;
                 live.push_back('{who, base, size, mode});
@@ -84,6 +91,7 @@ module tb_mem;
                 foreach (live[i]) if (live[i].who == r.who && live[i].base == r.base && live[i].size == r.size && live[i].mode != r.mode) at = 1;
                 if (at == 0) begin
                     m.release_(r.who, 32'(r.base), 33'(r.size));
+                    log("release", r.who, r.base, 0, r.size, '0, '0);
                     expect_("release", 0, '0, 0);
                     for (int a = r.base; a < r.base + r.size; a++) if (r.mode) ex[r.who][a]--; else sh[r.who][a]--;
                     live.delete(k);
@@ -93,6 +101,7 @@ module tb_mem;
                 foreach (live[i]) if (live[i].who == who && live[i].base == base && live[i].size == size) at = -1;
                 if (at >= 0) begin
                     m.release_(who, 32'(base), 33'(size));
+                    log("release", who, base, 0, size, '0, '0);
                     expect_("release of nothing", at, '0, base);
                 end
             end else if (op < 12) begin
@@ -101,6 +110,7 @@ module tb_mem;
                 begin
                     bit [DW-1:0] v, e;
                     v = m.read(who, 32'(base));
+                    log("read", who, base, 0, S, v, '0);
                     for (int i = 0; i < S; i++) e[8*i +: 8] = ref_mem[base + i];
                     if (v != e) begin bad++; $display("BAD read %0h: %h, expected %h", base, v, e); end
                 end
@@ -113,6 +123,7 @@ module tb_mem;
                 base = base / S * S;
                 if (base >= B) base = B - S;
                 m.write(who, 32'(base), v, strb);
+                log("write", who, base, 0, S, v, strb);
                 for (int i = 0; i < S; i++) if (strb[i]) ref_mem[base + i] = v[8*i +: 8];
                 touch("write", 3, who, base, S, 1'b1, strb);
             end else if (live.size() > 1) begin
@@ -130,6 +141,7 @@ module tb_mem;
                 end
                 if (from + size <= B && to + size <= B && (from + size <= to || to + size <= from)) begin
                     m.copy(who, 32'(to), 32'(from), 33'(size));
+                    log("copy", who, to, from, size, '0, '0);
                     e = -1;
                     for (int a = 0; a < size; a++)
                         if (sh[who][from + a] == 0 && ex[who][from + a] == 0 && (e < 0 || from + a < e)) e = from + a;
@@ -142,6 +154,7 @@ module tb_mem;
                 size = 1 + rnd(20);
                 base = B - rnd(size);
                 m.claim(who, 32'(base), 33'(size), mem_pkg::SHARE);
+                log("claim", who, base, 0, size, '0, '0);
                 expect_("claim outside", 6, '0, base);
             end
         end
@@ -170,10 +183,12 @@ module tb_mem;
 
     initial begin
         int seed, n;
+        string file;
         bit [63:0] v;
         if (!$value$plusargs("seed=%d", seed)) seed = 1;
         if (!$value$plusargs("n=%d", n)) n = 20000;
         void'($urandom(seed));
+        if ($value$plusargs("trace=%s", file)) trace = $fopen(file, "w");
         s.set_name(0, "channel 0");
         s.set_name(1, "channel 1");
         s.set_name(2, "the processor");
@@ -198,8 +213,10 @@ module tb_mem;
         if (bad != 0) $display("BAD scene");
         $display("SCENE END");                  // mem.py looks at the text of the reports above
 
-        for (int a = 0; a < B; a++) begin ref_mem[a] = 8'($urandom); m.poke(32'(a), ref_mem[a]); end
+        for (int a = 0; a < B; a++) begin ref_mem[a] = 8'($urandom); m.poke(32'(a), ref_mem[a]); log("poke", 0, a, 0, 1, DW'(ref_mem[a]), '0); end
         random_calls(n);
+        for (int a = 0; a < B; a++) log("peek", 0, a, 0, 1, DW'(m.peek(32'(a))), '0);
+        if (trace != 0) $fclose(trace);
         $display("COUNTS ok %0d claim %0d read %0d write %0d unclaimed %0d not-held %0d outside %0d", n_ok, n_hit[1], n_hit[2], n_hit[3], n_hit[4],
                  n_hit[5], n_hit[6]);
         if (bad == 0) $display("PASS");

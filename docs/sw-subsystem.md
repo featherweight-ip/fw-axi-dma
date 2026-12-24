@@ -261,10 +261,13 @@ finds the common case quickly; only pages with several owners need the exact ran
 **A conflict must never just wait.** The hardware would not wait, so waiting would hide a real bug. The model reports the conflict and names both
 parties. This is useful in itself: it finds software that touches a buffer the DMA still owns, which RTL simulation only shows as wrong data, if at all.
 
-**The memory object exists, in Verilator only so far:** `model/mem_if.sv`, with claims on byte ranges, copies that take time, and reads and writes that respect the claims.
-Not there yet: the page table, and C. A conflict ends the run with a line such as
+**The memory object exists in Verilator:** `model/mem_if.sv`, with claims on byte ranges, copies that take time, and reads and writes that respect the claims.
+Not there yet: the page table. A conflict ends the run with a line such as
 `CONFLICT: the processor reads 00000220..00000227, but channel 0 holds 00000203..00000223 exclusive`. A copy also needs its own claims: an accelerator that
 forgets one is reported. `python checks/mem/mem.py --mutants` compares random calls with a model that counts per byte, and finds 19 planted bugs.
+
+**The same operations exist in C, without time:** `zsp_mem.h` in the runtime of zuspec-be-sw. `python checks/mem/cmem.py --mutants` repeats the random calls of the
+Verilator bench there: same reports in the same words, same data; 20 planted bugs are found. The C generator does not use it yet, so accelerators do not run in C.
 
 **Planted conflicts in a whole system are all reported,** with both parties and their bytes: `python checks/csw/conflicts.py --mutants`, two channels on one memory,
 both accelerators or one of them beside a detailed channel. The processor writes a source or touches a destination in use, also those of the next job in line; two channels write the
