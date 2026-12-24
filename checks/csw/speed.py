@@ -474,7 +474,7 @@ def main():
     ap.add_argument("configs", nargs="*", default=["rd-32", "rd-64", "wr-32", "wr-64"])
     ap.add_argument("--only", nargs="+", choices=PROGRAMS, default=PROGRAMS)
     ap.add_argument("--buf", type=int, default=1, help="items in each buffer (RV_BUF); the G-form needs 2 for a beat in every clock")
-    ap.add_argument("--room", type=int, default=64, help="items in the channels of the beats, for c-pr, c-gr and c-gpr")
+    ap.add_argument("--room", type=int, default=64, help="items in the channels of the beats (systems with several memories: in all inner channels), for c-pr, c-gr and c-gpr")
     ap.add_argument("--copies", type=int, default=6)
     ap.add_argument("--ms", type=int, default=60, help="how long each copy repeats the input")
     ap.add_argument("--seed", type=int, default=1)
@@ -485,8 +485,8 @@ def main():
         ap.error(f"configurations: {' '.join(known)}")
     designs = {}
     for c in a.configs:
-        if beats := config(c)[0].get("beats"):
-            room = {b: a.room for b in beats}
+        if config(c)[0].get("beats"):
+            room = {b: a.room for b in system.roomy(c)}
             designs[c] = {"c-g": GDesign(c, RV_BUF=a.buf), "c-gr": RunDesign(c, room=room, RV_BUF=a.buf), "c-gpr": system.PRunDesign(c, room=room, RV_BUF=a.buf)}
             if c in (*system.COPY, *system.MANY) and "c-a" in a.only:
                 designs[c]["c-a"] = x = RunDesign(c, room=room, versions=system.picked(c, ACCEL), RV_BUF=a.buf)

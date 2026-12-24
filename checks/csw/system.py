@@ -270,10 +270,17 @@ class PRunDesign(gruns.RunDesign):
     form = "pform"
 
 
-def in_runs(name, a, seed, n, sub, rtl, edit=None):
-    """The C in runs with room ``n``, with `--pform` of the P-form blocks: (its complaints and differences, what is wrong with the contents, counts, items moved)."""
+def roomy(name, few=True):
+    """The channels that get room in fast C."""
+    eng = config(name)[0]
+    return [*eng["beats"], *(eng.get("few", ()) if few else ())]
+
+
+def in_runs(name, a, seed, n, sub, rtl, edit=None, few=True):
+    """The C in runs with room ``n``, with `--pform` of the P-form blocks: (its complaints and differences, what is wrong with the contents, counts, items moved).
+    Without ``few`` only the channels of beats have room, so that these run full."""
     x = gruns.prepare(name, options(a, seed), f"p-{sub}" if a.pform else f"pick-{a.pick}-{sub}" if a.pick else sub)
-    design = (PRunDesign if a.pform else gruns.RunDesign)(name, edit, room={b: n for b in config(name)[0]["beats"]},
+    design = (PRunDesign if a.pform else gruns.RunDesign)(name, edit, room={b: n for b in roomy(name, few)},
                                                           versions=picked(name, a.pick) if a.pick else None)
     why = run_c(x, design, [], seed, a.stall, edit)
     if a.pick:
@@ -306,6 +313,9 @@ def check_runs(name, a, seed):
     for n in a.room:
         diff, wrong, count, places[f"moved with room {n}"] = in_runs(name, a, seed, n, f"room{n}", rtl)
         bad += [f"room {n}: {x}" for x in diff + wrong]
+        if n and a.mutants and config(name)[0].get("few"):      # `plant_runs` needs it
+            diff, wrong, *_ = in_runs(name, a, seed, n, f"beats{n}", rtl, few=False)
+            bad += [f"room {n} for beats only: {x}" for x in diff + wrong]
     return bad, {**count, **places}, {}, time.time() - t0
 
 
@@ -338,13 +348,13 @@ def plant_runs(m, a):
         if not edit:
             continue
         _, rtl = rtl_items(name, a, seed, False)
-        for n in a.room:
+        for n, few in [(n, few) for few in (True, False) for n in a.room if few or n and config(name)[0].get("few")]:
             if edit[0] == "RUNS" and n < 4:
                 continue
-            diff, wrong, *_ = in_runs(name, a, seed, n, m, rtl, edit)
+            diff, wrong, *_ = in_runs(name, a, seed, n, m, rtl, edit, few)
             if diff and wrong or (diff or wrong) and m in {**RUN_MUTANTS, **PROCESS_MUTANTS, **FULL_MUTANTS}:
                 shutil.rmtree(gruns.OUT / f"{name}-s{seed}" / (f"p-{m}" if a.pform else m))
-                return f"caught in {name} room {n}: {(diff or wrong)[0].strip()[:110]}" + (f"; {wrong[0][:80]}" if diff and wrong else "")
+                return f"caught in {name} room {n}{'' if few else ' for beats only'}: {(diff or wrong)[0].strip()[:110]}" + (f"; {wrong[0][:80]}" if diff and wrong else "")
             seen += diff[:1] + wrong[:1]
     return "NOT CAUGHT" + (f" by both: {seen[0]}" if seen else "")
 
@@ -473,7 +483,7 @@ def main():
     ap.add_argument("--pform", action="store_true", help="the P-form RTL against the G-form RTL; with --runs the C of the P-form instead")
     ap.add_argument("--orig", action="store_true", help="the RTL with the original's engines (verilog-axi) against that with ours, copy systems only")
     ap.add_argument("--pick", metavar="VERSION[,CHANNEL=VERSION ..]", help="the RTL with a version for each channel, chosen by a `config`, against ours; with --runs the C instead")
-    ap.add_argument("--room", type=int, nargs="+", default=[0, 64], help="with --runs: items in the channels of the beats; 0: as in the RTL")
+    ap.add_argument("--room", type=int, nargs="+", default=[0, 64], help="with --runs: items in the channels of the beats (systems with several memories: in all inner channels); 0: as in the RTL")
     ap.add_argument("-j", type=int, default=2)
     a = ap.parse_args()
     if set(a.configs) - {*ALL, *MANY}:

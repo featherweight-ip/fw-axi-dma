@@ -151,7 +151,7 @@ class Processed(gruns.RunDesign):
 
 def program(choice, edit, root):
     """The C of the system, with a processor."""
-    design = Processed(NAME, edit, room={b: ROOM for b in config(NAME)[0]["beats"]}, versions=system.picked(NAME, CHOICES[choice]))
+    design = Processed(NAME, edit, room={b: ROOM for b in system.roomy(NAME)}, versions=system.picked(NAME, CHOICES[choice]))
     if design.wrong_choice:
         raise SystemExit(f"{choice}: {design.wrong_choice}")
     shutil.rmtree(root, ignore_errors=True)

@@ -12,6 +12,14 @@ HALF = MEM // 2
 JOB = (AW, AW, 20, 8)       # copy_job_t: src, dst, len, tag
 
 
+def few_items(n, m):
+    """The inner channels that carry one item for a transfer or a burst. Room there too makes fast C 4 to 12 % faster with 8 channels
+    and 4 memories; with one memory it is up to 10 % slower."""
+    each = ("ar[{}]", "aw[{}]", "b[{}]", "req_aw[{}]", *(f"ch{{}}.{x}" for x in ("rd_desc", "rd_sts", "wr_desc", "wr_sts", "ctl.ent", "rd.cmd", "rd.front.cmd_a", "wr.ent_e", "wr.ent_s")))
+    return [*(x.format(k) for k in range(n) for x in each), *(f"{c}{i}[{k}]" for i in range(m) if m > 1 for k in range(n) for c in ("ar", "aw", "b")),
+            *(f"{x}_{c}" for x in names(m) for c in ("ar", "aw", "b"))]
+
+
 def names(mems):
     """The memories, as instances and as the first part of the names of their channels."""
     return [f"mem{m}" for m in range(mems)] if mems > 1 else ["mem"]
@@ -218,6 +226,7 @@ ENGINES.update({"copy" + (f"{n}m{m}" if m > 1 else str(n) if n > 1 else ""): dic
     orig_mutants=ORIG_MUTANTS,
     beats=[*(f"{c}{k}{e}" for k in range(n) for c, e in (("ch", ".data"), ("r[", "]"), ("w[", "]"), ("req_w[", "]"))), *(f"{x}_{c}" for x in names(m) for c in "rw"),
            *(f"{c}{i}[{k}]" for i in range(m) if m > 1 for k in range(n) for c in "rw")],     # between splitters and arbiters
+    few=few_items(n, m) if m > 1 else [],
     mixed=[f"{x}_w" for x in names(m)] if n > 1 else [],       # its beats have no number of the channel
     files=["rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv",
            "pform/rd_addr.sv", "gform/rd_cmd_chan.sv", "pform/rd_data.sv", "pform/wr_eng.sv", "gform/wr_sts_chan.sv", "pform/wr_sts.sv",
