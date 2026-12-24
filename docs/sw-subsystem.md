@@ -308,8 +308,10 @@ config fast;  design work.copy_system;  cell rv_if use work.rv_if;  cell copy_ch
 `shared`, as the memories do; it needs no `ID`, since the object gives it a number (`enter`), and its instance path stands in the messages; and it clears the low
 address bits where the aligned engines do. `python checks/csw/system.py copy4m2-32 --pick accel,memory=object --mutants` compares it with the detailed channels:
 every `done`, the bytes at the destination when `done` comes, and the memory at the end are the same, for up to 8 channels and 4 memories. The jobs are random, but
-those with an end outside the memory are left out: there the accelerator stops the run. Five planted bugs and a config without the memory rule are found. Fast beside
-detailed channels is tried in one configuration only.
+those with an end outside the memory are left out: there the accelerator stops the run. Five planted bugs and a config without the memory rule are found.
+
+**Fast beside detailed channels** works too, with the same comparison and planted bugs, on seed 1: `copy2-32 --pick gform,0=accel,memory=object`,
+`copy2-32 --pick accel,1=orig,memory=object` and `copy4m2-32 --pick pform,2=accel,memory=object`.
 
 **How far its time is off:** `python checks/csw/timing.py copy4m2-32` runs both and compares the clocks of `done`. Random jobs of up to 1 KB, no stalls; fitted
 on seed 1, and seed 2 (1 and 4 channels) gives about the same:
@@ -321,6 +323,20 @@ on seed 1, and seed 2 (1 and 4 channels) gives about the same:
 | 8, 4 | -4 to +10 % | 37 to 79 % |
 
 So use it for the time of a whole workload, not for the latency of one job among others. Before the fit it was up to twice too fast: it took one clock per word.
+
+In a mix the two kinds share the time of each RAM port: a burst of a detailed RAM waits for the slices of the accelerators that came before it, and they for the
+burst. Without that they did not see each other, and a channel was up to 54 % too fast. Without accelerators the clocks of the detailed memories do not
+change. `python checks/csw/timing.py copy4m2-32 --pick gform,0=accel`, last `done` of a channel against a run with detailed channels only, seed 1:
+
+| Mix (configuration) | Accelerators | Detailed channels |
+|---|---|---|
+| 1 accelerator, 1 detailed (`copy2-32`) | -12 % | +19 % |
+| 1 accelerator, 1 detailed (`copy2-32u`) | -11 % | +13 % |
+| 3 accelerators, 1 detailed (`copy4m2-64u`) | -12 to -5 % | +15 % |
+| 1 accelerator, 3 detailed (`copy4m2-32`) | -36 % | +1 to +7 % |
+
+The last row is the weak one. The likely reason: only one burst of all the detailed channels waits at a RAM at a time, so a lone accelerator gets about every second turn
+instead of every fourth. Read the time of the detailed channels from such a mix, not that of the accelerator.
 
 **The form is P-form plus a memory port.** The same generator handles it, and only the few `mem` operations are new, in the runtime. It is just as
 useful for blocks without a detailed version yet.

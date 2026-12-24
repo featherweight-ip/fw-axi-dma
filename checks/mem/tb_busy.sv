@@ -60,6 +60,29 @@ module tb_busy;
         n_scenes++;
     endtask
 
+    // `turn`, the bursts of detailed RAMs, between slices of copies. All in one clock, on RAM 0 (read) and RAM 1 (write), 2 clocks for a word.
+    task automatic expect_(input string what, input bit [63:0] from, at, input int want);
+        if (int'(at - from) != want) begin
+            bad++;
+            $display("BAD turn, %s: %0d, expected %0d", what, at - from, want);
+        end
+    endtask
+    task automatic turn_scene();
+        bit [63:0] from;
+        repeat (2000) @(posedge clk);
+        from = p.now;
+        expect_("a burst",                    from, p.turn(1'b0, 32'h00000, 8), 0);          // read port of RAM 0 until 16
+        expect_("never behind a burst",       from, p.turn(1'b0, 32'h00000, 8), 0);          // still 16
+        expect_("a copy behind a burst",      from, p.take(from, 0, 1, 4, 4), 32);           // reads 16..24, writes 24..32
+        expect_("a read burst behind a copy", from, p.turn(1'b0, 32'h00000, 4), 24);         // until 32
+        expect_("a write burst behind it",    from, p.turn(1'b1, 32'h10000, 16), 32);        // until 64
+        expect_("the other write port",       from, p.turn(1'b1, 32'h00000, 4), 0);
+        expect_("the other read port",        from, p.turn(1'b0, 32'h10000, 4), 0);
+        expect_("a copy behind both",         from, p.take(from, 0, 1, 4, 4), 72);           // reads 32..40, writes 64..72
+        expect_("a read burst behind that",   from, p.turn(1'b0, 32'h00000, 4), 40);
+        n_scenes++;
+    endtask
+
     job_t jobs [J];
     int   t_end [J];
     for (genvar i = 0; i < J; i++) begin : g
@@ -130,6 +153,8 @@ module tb_busy;
         lead_scene("source unaligned, 2", 32'h10000, 32'h00002, 4,    4,   16,  32'h10010, 32'h00010, 4,   6,  18);
         // The read port is free at 8 for the third RAM's reader too: reads 0..8, writes 8..16.
         lead_scene("nothing shared",      32'h10000, 32'h00000, 16,   8,   26,  32'h30000, 32'h20000, 16,  16,  34);
+
+        turn_scene();
 
         @(posedge clk);
         from = int'($time);

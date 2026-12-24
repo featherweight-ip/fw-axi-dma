@@ -27,7 +27,10 @@
 // behind: jobs that compete take turns. Two jobs that ask in the same clock are served in no defined order.
 // `busy` waits until the copy is over. `move` comes back as soon as the next job of the same party may ask, and says when this one is over
 // (wait with `until_`): so the jobs of one party overlap as in a detailed channel. ROOM is how many may be under way in each party; for the
-// accelerators to respect, nothing here looks at it. Only these two use the ports' clocks: `read` and `write` do not take a port's time.
+// accelerators to respect, nothing here looks at it.
+// `read` and `write` take no time here: a detailed RAM has clocks of its own. For it to share a port with the copies, it calls `turn` for each
+// burst: the port is then taken for so many words, and the burst may start in the clock that `turn` gives: after the slices of copies that came
+// before it. It never waits for another burst, so without copies a RAM has the same clocks as without `turn`. One burst at a time may wait.
 // The defaults are fitted to model/system/copy_channel.sv with RV_BUF = 1 (checks/csw/timing.py).
 //
 // The `verilator` comments keep the functions out of line and the loops as loops: otherwise each call becomes thousands of lines of C++.
@@ -77,6 +80,8 @@ interface mem_if
     clocks_t now;
     clocks_t rd_free [PORTS];      // first clock in which the port has nothing to do yet
     clocks_t wr_free [PORTS];
+    clocks_t rd_copy [PORTS];      // the same for copies only: a detailed burst waits for these
+    clocks_t wr_copy [PORTS];
     always_ff @(posedge clk) now <= now + 1;
 
     // what the last call found
@@ -271,7 +276,20 @@ interface mem_if
         wr_at = later(rd_at + lead(rd_words), wr_free[wr]);
         rd_free[rd] = rd_at + rd_words * clocks_t'(WORD);
         wr_free[wr] = wr_at + wr_words * clocks_t'(WORD);
+        rd_copy[rd] = rd_free[rd];
+        wr_copy[wr] = wr_free[wr];
         return later(rd_free[rd], wr_free[wr]);
+    endfunction
+
+    // A burst of a detailed RAM at `addr` takes its read or write port; gives the clock in which it may start: `now` if no copy has the port.
+    function automatic clocks_t turn(input bit is_write, input addr_t addr, input int beats);
+        clocks_t at;
+        int      ram;
+        ram = port(addr);
+        at = later(now, is_write ? wr_copy[ram] : rd_copy[ram]);
+        if (is_write) wr_free[ram] = at + clocks_t'(beats * WORD);
+        else          rd_free[ram] = at + clocks_t'(beats * WORD);
+        return at;
     endfunction
 
     task automatic until_(input clocks_t t);

@@ -57,7 +57,8 @@ class Choice(list):
         one = len(self) > 1 and self[0] != self[1] and len(set(self[1:])) == 1       # channel 0 differs from the others
         out = {m: ("pick.sv", *e) for m, e in WRONG.items()} if one else {}
         if "accel" in self:         # the other wrong rules name parts that an accelerator does not have
-            return {**{m: e for m, e in out.items() if m == "no-instance-rule"}, **ACCEL_WRONG}
+            rule = {"no-instance-rule": ("pick.sv", *WRONG["no-instance-rule"])} if len(set(self)) > 1 else {}
+            return {**rule, **ACCEL_WRONG}
         return {**out, **(OBJECT_WRONG if self.memory == "object" else {})}
 
 
@@ -84,8 +85,9 @@ def parse(text, channels):
 
 
 def config(versions, top="tb", system="tb.dut"):
-    """The config for the top module ``top``, with the copy system at ``system``. Without `default liblist`: that would come before the library of the channel for what is inside the channel."""
-    common = max(versions, key=versions.count)
+    """The config for the top module ``top``, with the copy system at ``system``. Without `default liblist`: that would come before the library of the channel for what is inside the channel.
+    In a mix the accelerator is never the version for all: a channel without its rule is then a detailed one, which has the parts that the testbench looks at, so `wrong` can report it."""
+    common = max([v for v in versions if v != "accel"] or versions, key=versions.count)
     rules = [f"cell copy_channel use {common}.copy_channel;"]
     rules += [f"instance {system}.ch{k} use {v}.copy_channel;" for k, v in enumerate(versions) if v != common]
     if versions.memory == "object":

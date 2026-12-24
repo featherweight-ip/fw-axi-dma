@@ -37,6 +37,19 @@ module ram #(parameter int MEM_AW = 16, parameter int BASE = 0) (
     assign qr = ar.item;
     assign qw = aw.item;
 
+    // A burst starts when its port is free of accelerators (`turn`): at once if there are none.
+    bit           rd_wait;   // why: S  the read burst at the input has its turn at `rd_at`
+    bit [63:0]    rd_at;     // why: S  in clocks of the object
+    bit           wr_wait;   // why: S  the same for the write burst
+    bit [63:0]    wr_at;     // why: S
+
+    // The first clock in which the burst at the input may start: asked once, and kept if it has to wait.
+    function automatic bit [63:0] turn(input bit is_write, input bit waits, input bit [63:0] at, input bit none, input bit [31:0] addr, input bit [7:0] len);
+        if (none)  return shared.now;
+        if (waits) return at;
+        return shared.turn(is_write, addr, int'(len) + 1);
+    endfunction
+
     bit           rd_run;    // why: S  a read burst is being answered
     bit [CHW-1:0] rd_ch;     // why: S  its channel
     bit [WAW-1:0] rd_word;   // why: S  next beat
@@ -48,18 +61,26 @@ module ram #(parameter int MEM_AW = 16, parameter int BASE = 0) (
     bit [WAW-1:0] wr_word;   // why: S  next beat
     bit           wr_none;   // why: F  the burst is outside the memory
 
-    always_ff @(posedge clk)
+    always_ff @(posedge clk) begin
+        bit [63:0] at;
         if (rst) begin
+            rd_wait <= 1'b0;
+            wr_wait <= 1'b0;
             rd_run <= 1'b0;
             wr_run <= 1'b0;
         end else begin
             if (ar.has && !rd_run) begin : rd_start
+                at = turn(1'b0, rd_wait, rd_at, (qr.ar.addr >> MEM_AW) != BASE, qr.ar.addr, qr.ar.len);
+                rd_at   <= at;
+                rd_wait <= at > shared.now;
+                if (at <= shared.now) begin
                 rd_ch   <= qr.ch;
                 rd_word <= WAW'(qr.ar.addr >> BS);
                 rd_left <= qr.ar.len;
                 rd_none <= (qr.ar.addr >> MEM_AW) != BASE;
                 rd_run  <= 1'b1;
                 ar.pop();
+                end
             end
             if (rd_run && r.room) begin : rd_beat
                 r.load('{ch: rd_ch, r: '{data: fetch(rd_ch, rd_word, rd_none), resp: rd_none ? 2'b11 : 2'b00}});
@@ -68,11 +89,16 @@ module ram #(parameter int MEM_AW = 16, parameter int BASE = 0) (
                 if (rd_left == 0) rd_run <= 1'b0;
             end
             if (aw.has && !wr_run) begin : wr_start
+                at = turn(1'b1, wr_wait, wr_at, (qw.aw.addr >> MEM_AW) != BASE, qw.aw.addr, qw.aw.len);
+                wr_at   <= at;
+                wr_wait <= at > shared.now;
+                if (at <= shared.now) begin
                 wr_ch   <= qw.ch;
                 wr_word <= WAW'(qw.aw.addr >> BS);
                 wr_none <= (qw.aw.addr >> MEM_AW) != BASE;
                 wr_run  <= 1'b1;
                 aw.pop();
+                end
             end
             if (wr_run && w.has && (!w.item.last || b.room)) begin : wr_beat
                 if (!wr_none) shared.write(int'(wr_ch), address(wr_word), w.item.data, w.item.strb);
@@ -84,4 +110,5 @@ module ram #(parameter int MEM_AW = 16, parameter int BASE = 0) (
                 w.pop();
             end
         end
+    end
 endmodule

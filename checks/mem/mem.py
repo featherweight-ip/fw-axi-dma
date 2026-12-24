@@ -58,6 +58,12 @@ TIME_MUTANTS = {   # looked for with tb_busy.sv only
     "first-word": ("if (done == 0) first = end_t'(base) / end_t'(STRB);", ""),
     "last-word": ("+ done + n - 1) / end_t'(STRB);", "+ done + n) / end_t'(STRB);"),
     "ports-swapped": ("take(now, rd, port(addr_t'(dst + done)), reads,", "take(now, port(addr_t'(dst + done)), rd, reads,"),
+    "turn-at-once": ("at = later(now, is_write ? wr_copy[ram] : rd_copy[ram]);", "at = now;"),
+    "turn-behind-bursts": ("is_write ? wr_copy[ram] : rd_copy[ram]", "is_write ? wr_free[ram] : rd_free[ram]"),
+    "turn-other-port": ("is_write ? wr_copy[ram] : rd_copy[ram]", "is_write ? rd_copy[ram] : wr_copy[ram]"),
+    "turn-read-free": ("else          rd_free[ram] = at + clocks_t'(beats * WORD);", ""),
+    "turn-write-free": ("if (is_write) wr_free[ram] = at + clocks_t'(beats * WORD);\n        else ", "if (!is_write)"),
+    "turn-word": ("rd_free[ram] = at + clocks_t'(beats * WORD);", "rd_free[ram] = at + clocks_t'(beats);"),
 }
 TEXTS = [   # of the scene, in this order
     r"the processor writes 00000118\.\.0000011f, but channel 0 holds 00000100\.\.00000120 shared",
