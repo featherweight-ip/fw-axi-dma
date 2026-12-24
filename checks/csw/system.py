@@ -35,6 +35,9 @@ bugs in the adapters around those engines.
 all and the original in channel 0. The simulator says which one each channel has, and a run fails if that is not the one asked for (`pick.py`).
 `--mutants` plants wrong rules in the config, which Verilator takes without a message; they need channel 0 to differ from the others.
 
+`--pick gform,memory=object`: the memories keep their bytes in the shared memory object (`model/object/ram.sv`, `model/mem_if.sv`), also with other versions of the
+channels. There each channel has a claim on what it may write, so a write by another is reported. `--mutants` plants bugs in that version, and a config without its rule.
+
 `--runs --pick gform,1=pform`: the C of `--runs`, made from the design with the same `config`: the front end reads the same libraries and rules. The run
 prints which version each channel has in the C, and fails if it is not the one asked for. `orig` can't be in the C: the message names the channel's
 instance and the module. `--mutants` plants the same wrong rules.
@@ -371,10 +374,12 @@ def in_pform(name, a, seed, sub, rtl, edit=None):
     eng, dw, _ = config(name)
     if a.pick:
         said, why = [[x for x in why if x.startswith("version ") == is_it] for is_it in (True, False)]
-        other, seen = pick.wrong(said, design.versions, pick.copies({v: pform.sources(eng, v) for v in pick.VERSIONS}))
+        other, seen = pick.wrong(said, design.versions, pick.copies({v: pform.sources(eng, v) for v in pick.VERSIONS}),
+                                 memories=[m.split(".")[0] for m in eng["memories"]])
         why = other + why
         if not edit:
-            print(f"{name} seed {seed}: the simulator has " + ", ".join(f"channel {k} {v}" for k, v in enumerate(seen)))
+            print(f"{name} seed {seed}: the simulator has " + ", ".join(f"channel {k} {v}" for k, v in enumerate(seen))
+                  + (", the memories in the shared object" if design.versions.memory == "object" else ""))
     bad, count, _ = difference(design, rtl, x, eng.get("mixed", ()), eng.get("channels", 2), "rtl", WHO[a.form], dw if a.form == "orig" or "orig" in (design.versions or ()) else 0)
     return why + bad, wrong_in(x, name, "rtl"), count
 
@@ -400,13 +405,21 @@ def plant_pform(m, a):
 
 
 def plant_pick(m, a):
-    """A wrong rule in the config: the choice that the simulator reports must be another than the one asked for."""
+    """A wrong rule in the config: the choice that the simulator reports must be another than the one asked for. A bug in the memories on the object: the
+    contents or a claim must show it, in one of the configurations at least."""
     for name in a.configs:
+        edit = picked(name, a.pick).planted()[m]
         _, rtl = rtl_items(name, a, a.seed[0], False)
-        diff, _, _ = in_pform(name, a, a.seed[0], f"pick-{a.pick}-{m}", rtl, ("pick.sv", *pick.WRONG[m]))
-        if not any(x.startswith("channel ") for x in diff):
-            return f"NOT CAUGHT in {name}"
-    return f"caught in {name}: {next(x for x in diff if x.startswith('channel '))[:150]}"
+        diff, wrong, _ = in_pform(name, a, a.seed[0], f"pick-{a.pick}-{m}", rtl, edit)
+        if edit[0] == "pick.sv":
+            why = [x for x in diff if x.startswith(("channel ", "memory "))]
+            if not why:
+                return f"NOT CAUGHT in {name}"
+        else:
+            why = [x for x in diff if "CONFLICT" in x] + wrong
+            if why:
+                break
+    return f"caught in {name}: {why[0][:170]}" if why else "NOT CAUGHT"
 
 
 def main_pform(a):
@@ -423,7 +436,7 @@ def main_pform(a):
         bugs = dict.fromkeys(m for c in a.configs for m in config(c)[0].get(f"{a.form}_mutants", ())) if a.mutants else ()
         plants = [(m, ex.submit(plant_pform, m, a)) for m in bugs]
         if a.pick and a.mutants:
-            plants = [(m, ex.submit(plant_pick, m, a)) for m in pick.WRONG]
+            plants = [(m, ex.submit(plant_pick, m, a)) for m in picked(a.configs[0], a.pick).planted()]
         for m, f in plants:
             print(f"planted {m}: {f.result()}")
             failed |= f.result().startswith("NOT")
@@ -455,8 +468,10 @@ def main():
             versions = [picked(c, a.pick) for c in a.configs]
         except ValueError as e:
             ap.error(f"--pick: {e}")
-        if a.mutants and any(set(v[1:]) != {v[-1]} or v[0] == v[-1] for v in versions):
-            ap.error("--pick with --mutants: channel 0 must have another version than the others, as in pform,0=orig")
+        if a.runs and any(v.memory == "object" for v in versions):
+            ap.error("--runs: the C has no shared memory object yet, so no memory=object")
+        if a.mutants and not all(v.planted() for v in versions):
+            ap.error("--pick with --mutants: channel 0 must have another version than the others, as in pform,0=orig, or the memories, as in gform,memory=object")
     if a.runs:
         return main_runs(a)
     a.form = "orig" if a.orig else "pick" if a.pick else "pform"

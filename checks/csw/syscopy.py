@@ -120,6 +120,16 @@ def contents(channels, mems=1):
     return f
 
 
+def claims(channels, mems):
+    """Who may touch what for the whole run, by `stimulus`, for a memory object: (party, first byte, bytes, mode). Each channel has its part of the
+    destinations; the sources are held shared by a party that is no channel, so whoever writes there is reported."""
+    part, out = HALF // channels, []
+    for m in range(mems):
+        out += [(ch, m * MEM + (HALF + (channels - 1 - ch) * part if m & 1 else ch * part), part, "EXCLUSIVE") for ch in range(channels)]
+        out.append((channels, m * MEM + (not m & 1) * HALF, HALF, "SHARE"))
+    return out
+
+
 def count(channels):
     """The beats of all copies."""
     return lambda stim, dw: sum(-(-split(v, JOB)[2] // (dw // 8)) for ch in range(channels) for v in stim[f"job{ch}"])
@@ -185,7 +195,7 @@ ORIG_MUTANTS = {
 # `pform/` is the form that was asked for. The two pass-through blocks are always the G-form ones: the others are slots on pins,
 # made for a channel without a buffer on that side (as in `rd_eng_top`), and here every channel has both buffers.
 ENGINES.update({"copy" + (f"{n}m{m}" if m > 1 else str(n) if n > 1 else ""): dict(
-    top="copy_sys", defines={f"CH{n}": 1, f"MEM{m}": 1}, stimulus=stimulus(n, m), contents=contents(n, m), memories=memories(m), channels=n, count=count(n),
+    top="copy_sys", defines={f"CH{n}": 1, f"MEM{m}": 1}, stimulus=stimulus(n, m), contents=contents(n, m), memories=memories(m), claims=claims(n, m), channels=n, count=count(n),
     speed={"long": dict(n=128 // n, sizes=(HALF // n // 2, HALF // n)), "short": dict(n=4000 // n, sizes=(1, 700))},      # for `speed.py`
     mutants={**(SHARED_MUTANTS if n > 1 else {}), **(SPLIT_MUTANTS if m > 1 else {})} or MUTANTS,
     pform_mutants=SPLIT_MUTANTS if m > 1 else SHARED_MUTANTS if n > 1 else PFORM_MUTANTS,       # those of the control are caught with one channel

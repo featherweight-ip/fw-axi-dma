@@ -6,7 +6,10 @@ the library for all channels and for single ones, so the design source has no tr
 
 Verilator ignores rules that it does not know or can't apply, without a message. So a run must check the choice. Every file of a library
 is a copy whose module says at the start which instance and library it is (`%m %l`); `wrong` compares that with what was asked for.
-The front end reads the same libraries and rules (`compilation`), and `chosen` has the same lines from it."""
+The front end reads the same libraries and rules (`compilation`), and `chosen` has the same lines from it.
+
+`memory=object` chooses a version of the memories too: `model/object/ram.sv`, which keeps the bytes in the shared memory object (`model/mem_if.sv`), an
+instance in the testbench. In Verilator only."""
 import re
 import tempfile
 from pathlib import Path
@@ -16,6 +19,7 @@ import pyslang
 VERSIONS = {"gform": "our engines, G-form", "pform": "our engines, P-form", "orig": "the original's engines (verilog-axi)"}
 # Not of one channel. A part that is missing here gets into the libraries, and `wrong` reports it: it is outside the channels.
 SHARED = {"rv_if", "ar_arb", "aw_arb", "burst_hold", "r_route", "ram", "rd_split", "wr_split", "copy_sys"}
+OBJECT = Path(__file__).resolve().parents[2] / "model/object/ram.sv"
 # Wrong rules, planted in the config: (pattern, new text). They apply where channel 0 has another version than the others.
 WRONG = {
     "unknown-library": (r"(instance \S+ use )\w+", r"\1nolib"),
@@ -23,14 +27,38 @@ WRONG = {
     "one-level-deeper": (r"instance (\S+) use (\w+)\.copy_channel", r"instance \1.rd use \2.rd_engine"),
     "no-instance-rule": (r"instance .*?;", ""),
 }
+# With `memory=object`: a wrong rule, and bugs in that version, (file, pattern, new text). The testbench has claims on what each channel writes.
+OBJECT_WRONG = {
+    "no-memory-rule": ("pick.sv", r"cell ram use \S+;", ""),
+    "object-base": ("object/ram.sv", r"32'\(BASE\) << MEM_AW", "32'(BASE / 2 * 2) << MEM_AW"),
+    "object-strobes": ("object/ram.sv", r"w\.item\.strb\)", "w.item.strb | STRB'(2))"),
+    "object-who": ("object/ram.sv", r"int'\(wr_ch\)", "int'(wr_ch ^ 1'b1)"),
+    "object-outside": ("object/ram.sv", r"if \(!wr_none\)", "if (!wr_none || w.item.last)"),
+}
+
+
+class Choice(list):
+    """The version of each channel, and that of the memories: "words" (`model/system/ram.sv`) or "object"."""
+    memory = "words"
+
+    def planted(self):
+        """The wrong rules and bugs that show with this choice: {name: (file, pattern, new text)}."""
+        one = len(self) > 1 and self[0] != self[1] and len(set(self[1:])) == 1       # channel 0 differs from the others
+        out = {m: ("pick.sv", *e) for m, e in WRONG.items()} if one else {}
+        return {**out, **(OBJECT_WRONG if self.memory == "object" else {})}
 
 
 def parse(text, channels):
-    """`pform,0=orig`: the P-form in all channels but channel 0. The version for each channel; ValueError if it can't be."""
+    """`pform,0=orig`: the P-form in all channels but channel 0; `,memory=object`: that version of the memories. A `Choice`; ValueError if it can't be."""
     first, *rest = text.split(",")
-    out = [first] * channels
+    out = Choice([first] * channels)
     for r in rest:
         k, _, v = r.partition("=")
+        if k == "memory":
+            if v not in ("words", "object"):
+                raise ValueError(f"{r}: the memories are words or object")
+            out.memory = v
+            continue
         if not k.isdigit() or int(k) >= channels:
             raise ValueError(f"{r}: the channels are 0 to {channels - 1}, as in pform,0=orig")
         out[int(k)] = v
@@ -45,6 +73,8 @@ def config(versions, top="tb", system="tb.dut"):
     common = max(versions, key=versions.count)
     rules = [f"cell copy_channel use {common}.copy_channel;"]
     rules += [f"instance {system}.ch{k} use {v}.copy_channel;" for k, v in enumerate(versions) if v != common]
+    if versions.memory == "object":
+        rules.append("cell ram use object.ram;")
     return "\n    ".join(["config pick;", f"design work.{top};", "cell rv_if use work.rv_if;", *rules]) + "\nendconfig\n"
 
 
@@ -52,13 +82,14 @@ def is_shared(f):
     return f.stem in SHARED or f.stem.endswith("_pkg")
 
 
-def copies(files, says=True):
-    """{version: files of a design with it} to {version: {file name: text}}, of the files of a channel. With ``says`` each module says who it is."""
+def copies(files, says=True, shared=False):
+    """{version: files of a design with it} to {version: {file name: text}}, of the files of a channel. With ``says`` each module says who it is.
+    ``shared``: also the files that are not of a channel."""
     out = {}
     for version, fs in files.items():
         out[version] = {}
         for f in fs:
-            if not is_shared(f):
+            if shared or not is_shared(f):
                 sign = 'initial $display("version %m %l");\n' if says else ""
                 text, n = re.subn(r"^endmodule\b", sign + "endmodule", f.read_text(), flags=re.M)
                 assert n == 1, f"{f}: {n} modules, not one"
@@ -120,17 +151,21 @@ def chosen(top):
     return out
 
 
-def wrong(lines, versions, libs, who="the simulator"):
+def wrong(lines, versions, libs, who="the simulator", memories=()):
     """What the simulator (or the front end, ``who``) says about its instances (`version tb.dut.ch0.rd gform.rd_engine`) against ``versions``: (differences, the version of each channel).
-    Each channel must have all modules of its library, and no other."""
+    Each channel must have all modules of its library, and no other. ``memories``: the instances of `ram`, which with `memory=object` must be of that library."""
     found, bad = [set() for _ in versions], []
+    objects = {f"tb.dut.{m}": "nothing" for m in memories} if versions.memory == "object" else {}
     for x in lines:
         _, inst, cell = x.split()
         m = re.match(r"tb\.dut\.ch(\d+)(\.|$)", inst)
         if m:
             found[int(m[1])].add(cell)
+        elif inst in objects:
+            objects[inst] = cell
         else:
             bad.append(f"{inst} is {cell}, but it is not in a channel")
+    bad += [f"memory {m} should be object.ram, {who} has {cell}" for m, cell in objects.items() if cell != "object.ram"]
     seen = []
     for k, (v, cells) in enumerate(zip(versions, found)):
         names = sorted({c.split(".")[0] for c in cells})

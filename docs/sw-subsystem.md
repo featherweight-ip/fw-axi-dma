@@ -262,7 +262,7 @@ finds the common case quickly; only pages with several owners need the exact ran
 parties. This is useful in itself: it finds software that touches a buffer the DMA still owns, which RTL simulation only shows as wrong data, if at all.
 
 **The memory object exists, in Verilator only so far:** `model/mem_if.sv`, with claims on byte ranges, copies that take time, and reads and writes that respect the claims.
-Not there yet: the detailed RAM blocks on the same object, the page table, and C. A conflict ends the run with a line such as
+Not there yet: the page table, and C. A conflict ends the run with a line such as
 `CONFLICT: the processor reads 00000220..00000227, but channel 0 holds 00000203..00000223 exclusive`. A copy also needs its own claims: an accelerator that
 forgets one is reported. `python checks/mem/mem.py --mutants` compares random calls with a model that counts per byte, and finds 18 planted bugs.
 
@@ -270,6 +270,12 @@ forgets one is reported. `python checks/mem/mem.py --mutants` compares random ca
 and each port has a clock "free from". Jobs that compete for a port take turns of at most `SLICE` bytes (1 KB), so a short job does not wait for all of a long
 one. Checked against clocks worked out by hand for 17 scenes of one to three jobs, with 15 planted bugs found. The delay (16 clocks) and the turns are assumed,
 not yet fitted to the detailed channel; and the port clocks see only accelerators, not the reads and writes of detailed blocks.
+
+**The detailed memories can keep their bytes in it:** `model/object/ram.sv` has the ports and the clocks of `model/system/ram.sv`, but reads and writes the object. A
+`config` rule, `cell ram use object.ram`, chooses it, so the design source does not change. It finds the object by name, as an instance `shared` in the testbench above
+it, so no module between needs a port for it. `python checks/csw/system.py copy4m2-32 --pick gform,memory=object --mutants` gives the same memory and statuses as the
+normal memories, also with the original's engines in a channel; four planted bugs and a config without the rule are found. The testbench holds claims on what each
+channel may write, for the whole run. The number a channel gives with a read is not tested yet: no source is claimed exclusively there.
 
 ### Accelerators, chosen with `config`
 

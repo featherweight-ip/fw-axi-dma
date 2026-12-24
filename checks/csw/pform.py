@@ -450,9 +450,31 @@ DRIVE = """  int in_{v}; bit end_{v}; bit [{w}-1:0] v_{v};
     end"""
 
 
+def object_text(eng, dw):
+    """In the testbench: the shared memory object, filled and dumped as words like the arrays of `ram`, with the claims of the entry (`claims`)."""
+    mems, words = eng["memories"], (1 << 16) * 8 // dw
+    each = lambda what: "\n".join(what.format(m=m, i=i) for i, m in enumerate(mems))
+    claims = "\n".join(f"    shared.claim({who}, {base}, {size}, mem_pkg::{mode});" for who, base, size, mode in eng["claims"])
+    return f"""  mem_if #(.AW({16 + (len(mems) - 1).bit_length()}), .DW({dw})) shared (.clk(clk));
+  bit [{dw - 1}:0] words [{words}];
+  initial begin
+{each('    $readmemh("{m}.in", words); store({i});')}
+{claims}
+  end
+  function automatic void store(input int m);
+    for (int i = 0; i < 65536; i++) shared.poke((m << 16) + i, words[i / {dw // 8}][i % {dw // 8} * 8 +: 8]);
+  endfunction
+  function automatic void load(input int m);
+    for (int i = 0; i < 65536; i++) words[i / {dw // 8}][i % {dw // 8} * 8 +: 8] = shared.peek((m << 16) + i);
+  endfunction
+  task dump();
+{each('    load({i}); $writememh("{m}.rtl", words);')}
+  endtask"""
+
+
 def build_rtl(name, design, edit=None):
     """The simulator with the sources in ``design.form``, or with ``design.versions`` for the channels of a copy system (`pick.py`).
-    ``edit``: a bug planted in one of the files, or in `pick.sv`."""
+    ``edit``: a bug planted in one of the files, in `pick.sv`, or in a library's (`object/ram.sv`)."""
     eng, dw, unal = config(name)
     decl, pins, body, finish = [], [], [], []
     for ch in design.channels:
@@ -470,17 +492,25 @@ def build_rtl(name, design, edit=None):
             body.append(f"  always @(posedge clk) {ch.consumer.pins['ready']} <= $urandom_range(99) >= stall;")
         body.append(f'  int f_{v}; initial f_{v} = $fopen("{n}.rtl", "w");\n'
                     f'  always @(posedge clk) if (dut.{n}.xfer) $fdisplay(f_{v}, "%h", dut.{n}.data);')
-    body += [f'  initial $readmemh("{m}.in", dut.{m});' for m in eng.get("memories", ())]
-    finish += [f'      $writememh("{m}.rtl", dut.{m});' for m in eng.get("memories", ())]
+    in_object = design.versions and design.versions.memory == "object"
+    if in_object:
+        body.append(object_text(eng, dw))
+        finish.append("      dump();")
+    else:
+        body += [f'  initial $readmemh("{m}.in", dut.{m});' for m in eng.get("memories", ())]
+        finish += [f'      $writememh("{m}.rtl", dut.{m});' for m in eng.get("memories", ())]
     tb = TB.format(decl="\n".join(decl), top=eng["top"], pins="".join(pins), body="\n".join(body),
                    any=" || ".join(f"dut.{c.name}.xfer" for c in design.channels), finish="\n".join(finish))
     files, libs, more = sources(eng, design.form), {}, {}
     if design.versions:
         files = [f for f in files if pick.is_shared(f)]
         libs, more = pick.copies({v: sources(eng, v) for v in pick.VERSIONS}), {"pick.sv": pick.config(design.versions)}
-        if edit:
-            more["pick.sv"], edit = once(edit[1], edit[2], more["pick.sv"], "pick.sv"), None
+        if in_object:
+            files.insert(0, ROOT / "model/mem_if.sv")
+            libs["object"] = pick.copies({"object": [pick.OBJECT]}, shared=True)["object"]
         more.update({f"{lib}/{n}": t for lib, texts in libs.items() for n, t in texts.items()})
+        if edit:
+            more[edit[0]], edit = once(edit[1], edit[2], more[edit[0]], edit[0]), None
     text = {f: once(edit[1], edit[2], f.read_text(), f.name) if edit and edit[0] == f.name else f.read_text() for f in files}
     ver = subprocess.run(["verilator", "--version"], capture_output=True, text=True, check=True).stdout
     key = hashlib.sha256("\0".join([ver, tb, "one driver", *text.values(), *(x for f in more.items() for x in f)]).encode()).hexdigest()[:12]
