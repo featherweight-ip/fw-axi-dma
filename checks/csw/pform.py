@@ -311,7 +311,7 @@ class Design:
                     self.ports.setdefault(e.inst, {})[e.port] = ch.name
         comps = {}
         for name, m in cm.instances.items():
-            mm = ModuleMapper(types.map_type, inputs=accel)
+            mm = ModuleMapper(types.map_type, inputs=accel, simulation=in_object)
             comps[name] = mm.map(m)
             self.check(comps[name], mm)
         self.generate(types.types, comps)

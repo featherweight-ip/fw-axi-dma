@@ -62,7 +62,6 @@ module ram #(parameter int MEM_AW = 16, parameter int BASE = 0) (
     bit           wr_none;   // why: F  the burst is outside the memory
 
     always_ff @(posedge clk) begin
-        bit [63:0] at;
         if (rst) begin
             rd_wait <= 1'b0;
             wr_wait <= 1'b0;
@@ -70,6 +69,7 @@ module ram #(parameter int MEM_AW = 16, parameter int BASE = 0) (
             wr_run <= 1'b0;
         end else begin
             if (ar.has && !rd_run) begin : rd_start
+                bit [63:0] at;
                 at = turn(1'b0, rd_wait, rd_at, (qr.ar.addr >> MEM_AW) != BASE, qr.ar.addr, qr.ar.len);
                 rd_at   <= at;
                 rd_wait <= at > shared.now;
@@ -89,6 +89,7 @@ module ram #(parameter int MEM_AW = 16, parameter int BASE = 0) (
                 if (rd_left == 0) rd_run <= 1'b0;
             end
             if (aw.has && !wr_run) begin : wr_start
+                bit [63:0] at;
                 at = turn(1'b1, wr_wait, wr_at, (qw.aw.addr >> MEM_AW) != BASE, qw.aw.addr, qw.aw.len);
                 wr_at   <= at;
                 wr_wait <= at > shared.now;
