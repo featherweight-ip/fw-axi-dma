@@ -61,7 +61,7 @@ MAIN = """
 static eng_t t;
 {files}
 int main(int argc, char **argv) {{
-    if (argc != 3) return 2;
+    if (argc != {args}) return 2;
     srand((unsigned)atoi(argv[1])); stall = atoi(argv[2]);
     eng_init(&t);
 {setup}
@@ -72,7 +72,7 @@ int main(int argc, char **argv) {{
         if (!busy && !moved && !waits) break;
         idle = moved ? 0 : idle + 1;
         if (idle > 100000) {{ puts("the C does not come to rest"); return 1; }}
-        if (busy || moved) {{ {tick}busy = eng_run(&t); }}
+        if (busy || moved) {{ {tick}busy = eng_run(&t);{tock} }}
     }}
 {finish}
     return 0; }}
@@ -107,6 +107,26 @@ static void look(const void *c, const void *item) {{
             uint32_t sum = 0;
             for (uint32_t i = 0; i < len; i++) sum = sum * 31 + (at + i < sizeof(ram) ? ram.bytes[at + i] : 0);
             fprintf(fast[k].f, "%x\\n", sum); }} }} }}"""
+# A processor that touches one word, as `PROCESSOR` of pform.py: the program's third argument is that of `+touch=`, or empty. The clocks in it do not count:
+# time in this C only orders things. The access comes between two calls of `eng_run`: after the one that took the N-th job, so its claims are there and its
+# copy is not over; or after the one that gave the N-th `done`.
+PROCESSOR = """static struct {{ int on, on_done, ch, n, write, who; unsigned at; }} cpu;
+static long taken(int ch) {{
+{taken}
+    return -1; }}
+static void processor(void) {{
+    if (!cpu.on || (cpu.on_done ? fast[cpu.ch].n_done : taken(cpu.ch)) < cpu.n) return;
+    cpu.on = 0;
+    uint64_t v = 0;
+    memcpy(&v, ram.bytes + cpu.at, shared.word);
+    if (cpu.write) sim_mem_write(&shared, cpu.who, cpu.at, v, ~(uint64_t)0);
+    else sim_mem_read(&shared, cpu.who, cpu.at);
+    puts("touched"); }}"""
+CPU_SETUP = """    if (argv[3][0]) {{
+        cpu.on = 1; cpu.who = zsp_mem_enter(&shared.m, "the processor");
+        if (sscanf(argv[3], "%d,%d,%d,%*d,%d,%x", &cpu.on_done, &cpu.ch, &cpu.n, &cpu.write, &cpu.at) != 5 || cpu.ch < 0 || cpu.ch >= {channels}
+            || !fast[cpu.ch].job || cpu.at > sizeof(ram) - shared.word) {{ puts("touch: no such access, or not at the job of an accelerator"); return 2; }}
+    }}"""
 METHODS = {"now": "sim_mem_now", "claim": "sim_mem_claim", "release_": "sim_mem_release", "copy": "sim_mem_copy", "read": "sim_mem_read",
            "write": "sim_mem_write", "turn": "sim_mem_turn", "until_": "sim_mem_until", "move": "sim_mem_move"}
 
@@ -114,6 +134,7 @@ METHODS = {"now": "sim_mem_now", "claim": "sim_mem_claim", "release_": "sim_mem_
 class RunDesign(Design):
     form = "gform"
     has_object = True
+    processor = False       # with the shared memory object: a processor that touches one word (`conflicts.py`)
 
     def __init__(self, name, *args, **more):
         self.memories = config(name)[0].get("memories", ())     # "<instance>.<array>"
@@ -153,7 +174,12 @@ class RunDesign(Design):
                 if self.versions[who:who + 1] != ["accel"]]
         out += [f'    fast[{k}].job = &t.c_job{k}; fast[{k}].done = &t.c_done{k}; fast[{k}].pack = pack_job{k}; fast[{k}].f = file("seen{k}", "c", "w");'
                 for k, v in enumerate(self.versions) if v == "accel"]
-        return OBJECT.format(size=mems << 16, dw=dw, mems=mems, words=(1 << 16) * 8 // dw, channels=n, low=0 if unal else dw // 8 - 1), out
+        text = OBJECT.format(size=mems << 16, dw=dw, mems=mems, words=(1 << 16) * 8 // dw, channels=n, low=0 if unal else dw // 8 - 1)
+        if self.processor:
+            text += "\n" + PROCESSOR.format(taken="\n".join(f"    if (ch == {k}) return fast[{k}].n_jobs - (long){self.ctype[f'job{k}'].c_name}_items(&t.c_job{k});"
+                                                           for k, v in enumerate(self.versions) if v == "accel"))
+            out.append(CPU_SETUP.format(channels=n))
+        return text, out
 
     def c_text(self):
         setup, pins, finish, files = self.log_setup("t.c_"), [], [], []
@@ -180,7 +206,7 @@ class RunDesign(Design):
                 "#include <stdio.h>\n#include <stdlib.h>\n"
                 "#define ZSP_GFORM_CHECK(c, t) do { if (!(c)) { puts(t); exit(1); } } while (0)\n" + self.prog.text()
                 + logs.format(channels="", count=len(self.channels), packs=self.packs())
-                + FILL + DUMP + MAIN.format(tick="shared.now++; " if self.in_object else "", files="\n".join(files), setup="\n".join(setup), pins="\n".join(pins), finish="\n".join(finish)))
+                + FILL + DUMP + MAIN.format(args=4 if self.processor else 3, tick="shared.now++; " if self.in_object else "", tock=" processor();" if self.processor else "", files="\n".join(files), setup="\n".join(setup), pins="\n".join(pins), finish="\n".join(finish)))
 
 
 def prepare(name, a, sub):

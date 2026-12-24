@@ -418,8 +418,8 @@ def build_runtime(d):
     return sorted(map(str, Path(d).glob("*.o")))
 
 
-def run_c(d, design, runtime, seed, stall, edit=None):
-    """Builds and runs the C in folder ``d``, which has the input files. Returns its complaints."""
+def build_c(d, design, runtime, edit=None):
+    """Builds the C in folder ``d``. Returns the program, for `start_c`."""
     text = design.c_text()
     if edit and edit[0] in ("C", "RUNS"):
         text = once(edit[1], edit[2], text, "C")
@@ -429,11 +429,21 @@ def run_c(d, design, runtime, seed, stall, edit=None):
     (d / "gcc.log").write_text(r.stderr)
     if r.returncode:
         raise SystemExit(f"gcc: {d}/gcc.log\n{r.stderr[:1500]}")
+    return d / "m"
+
+
+def start_c(d, exe, seed, stall, more=()):
+    """Runs the C in folder ``d``, which has the input files. Returns its complaints."""
     try:
-        r = subprocess.run(["./m", str(seed), str(stall)], cwd=d, capture_output=True, text=True, timeout=60, env={"ASAN_OPTIONS": "detect_leaks=0"})
+        r = subprocess.run([str(exe.resolve()), str(seed), str(stall), *more], cwd=d, capture_output=True, text=True, timeout=60, env={"ASAN_OPTIONS": "detect_leaks=0"})
     except subprocess.TimeoutExpired:
         return ["the C does not end"]
-    return r.stdout.splitlines() + ([f"the C stops with {r.returncode}: {r.stderr[:300]}"] if r.returncode else [])
+    return r.stdout.splitlines() + ([f"the C stops with {r.returncode}: {r.stderr[:600]}"] if r.returncode else [])
+
+
+def run_c(d, design, runtime, seed, stall, edit=None):
+    """`build_c` and `start_c` in the same folder."""
+    return start_c(d, build_c(d, design, runtime, edit), seed, stall)
 
 
 # ---- the RTL side

@@ -267,11 +267,19 @@ Not there yet: the page table. A conflict ends the run with a line such as
 forgets one is reported. `python checks/mem/mem.py --mutants` compares random calls with a model that counts per byte, and finds 19 planted bugs.
 
 **The same operations exist in C, without time:** `zsp_mem.h` in the runtime of zuspec-be-sw. `python checks/mem/cmem.py --mutants` repeats the random calls of the
-Verilator bench there: same reports in the same words, same data; 20 planted bugs are found. The C generator does not use it yet, so accelerators do not run in C.
+Verilator bench there: same reports in the same words, same data; 20 planted bugs are found. The generated C
+calls it for accelerators and for the detailed memories (`system.py --runs --pick accel,memory=object`).
 
 **Planted conflicts in a whole system are all reported,** with both parties and their bytes: `python checks/csw/conflicts.py --mutants`, two channels on one memory,
 both accelerators or one of them beside a detailed channel. The processor writes a source or touches a destination in use, also those of the next job in line; two channels write the
 same bytes, or one reads what the other writes. Touches after `done`, beside a buffer, or reads of a source are not reported. Five planted bugs in the claims are found.
+
+**The generated C reports the same conflicts,** in the same words (the same command runs both). But fast C has an order, not a time, so it can report only what overlaps in that order:
+- A processor touch while a job is under way, or after `done`, is judged as in Verilator. "20 clocks later" has no meaning there.
+- An accelerator's copy is over one round of the C after it began, whatever its length. A detailed channel that writes the same bytes some rounds later meets no claim any more,
+  and nothing is reported. In Verilator the one-job form of this scene is reported; in C the accelerator needs several jobs in a row for it. **So a C run without a report does not prove
+  that software is free of conflicts between an accelerator and a detailed channel;** run such a mix in Verilator. In the scenes tried, two accelerators are reported in both.
+- Four of the five planted bugs are found in C. The fifth drops a claim only while the accelerator waits for a memory port, and the C never waits there.
 
 - **Jobs of one channel** may write the same bytes, or write where an earlier job reads: they are done in order. But a job that reads what the job before it has yet to write is a conflict:
   wait for `done` first. This is no invention of the model: with two copies of 32 bytes, the detailed channel does read the old bytes. With 256 bytes the write happened to be ahead
