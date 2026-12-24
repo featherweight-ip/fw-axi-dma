@@ -245,6 +245,27 @@ The gains are those of the P-form. Against the unmodified `verilog-axi` system (
 
 To repeat: `python checks/csw/speed.py copy8m4-32 --buf 2 --copies 2 --only orig rtl-g c-g c-gr c-gpr`; for `verilog-axi` `python checks/csw/pure.py` (its first lines say what to build before).
 
+### Where the time goes
+
+Profiles of 8 x 4, 32 bits, long jobs (`perf`, `speed.py --parts`). Nothing was tuned.
+
+**The generated C** needs about 46 ns per beat, and no single part dominates:
+
+| part of the time | splitters | memories | arbiters, routers | burst hold | write engine | read engine |
+|---|---|---|---|---|---|---|
+| | 29 % | 18 % | 20 % | 12 % | 12 % | 9 % |
+
+- **Every beat is handed on about nine times,** each time copied and tested as an item of its own, at 4 to 8 ns. Calls are not the problem: one call moves about 28 beats.
+- **The sketch is fast because it moves a burst of 16 beats as one item.** Set to one beat per item (`K=1`) it falls from about 570 to about 65 MB/s, less than the generated C on the same host at the
+  same time (87 MB/s). So the factor of 7 to 9 fits the size of the items, not poor code for each beat. That bursts as items would bring the generated C near the sketch is an expectation; it was not built.
+
+**The Verilog** at 8 x 4 needs 3.4 us per clock in our subsystem with the original engines, and 1.3 us in the unmodified `verilog-axi` system:
+
+- **Channels between blocks (`rv_if`) take about 1.0 us of ours,** more than two thirds of a whole `verilog-axi` clock. 160 of them join the splitters to the arbiters. The rest of the difference is in the common
+  clocked code, which was not divided further.
+- **Not the cause:** `--timing` (no scheduler function reaches 1 % of the time), `--flatten` (no faster), the depth of the buffers (`RV_BUF` 1: the same time per clock, but 1.8 times the clocks).
+- Our system also moves fewer beats per clock, 2.2 instead of 3.6. Our jobs choose memories at random and can collide, the sizing bench spreads them evenly. That this explains it all was not checked.
+
 ## What is proved, what is only simulated, what is assumed
 
 - **Proved: nothing about the C.** No formal tool compares it with the RTL.
@@ -269,7 +290,7 @@ To repeat: `python checks/csw/speed.py copy8m4-32 --buf 2 --copies 2 --only orig
 
 - **The gain at 8 x 4 is far below the estimate.** Expected was 53 times burst by burst; against the same RTL it is 5 to 8. The RTL's speed was estimated right (11 MB/s then, 11 now). The C was not:
   the sketch moves 595 MB/s, the generated C 66 to 87. The page called the sketch an upper bound, but a goal of 20 left room for a factor of 2.6, and the factor is 7 to 9. What the
-  sketch leaves out is listed [above](#how-large-and-what-to-expect); how much each part costs was not measured.
+  sketch leaves out is listed [above](#how-large-and-what-to-expect); where the time goes is shown [here](#where-the-time-goes).
 - **A subsystem of our own is not faster in Verilator than `verilog-axi`'s.** That was named as a risk to the gain. The opposite came: ours takes over 4 times as long per beat, which makes the gain over it look larger.
 - **"From 4 channels the gain is steady" is wrong.** It still grows from 4 to 8 channels, and depends as much on the number of memories.
 - **Beat-by-beat C was expected to be about 6 times faster at 8 x 4.** The cycle-exact C is 4 to 7 times faster than our own subsystem, but hardly faster than `verilog-axi`'s.
