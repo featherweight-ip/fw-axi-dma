@@ -108,15 +108,17 @@ static void look(const void *c, const void *item) {{
             uint32_t sum = 0;
             for (uint32_t i = 0; i < len; i++) sum = sum * 31 + (at + i < sizeof(ram) ? ram.bytes[at + i] : 0);
             fprintf(fast[k].f, "%x\\n", sum); }} }} }}"""
-# A processor that touches one word, as `PROCESSOR` of pform.py: the program's third argument is that of `+touch=`, or empty. The clocks in it do not count:
-# time in this C only orders things. The access comes between two calls of `eng_run`: after the one that took the N-th job, so its claims are there and its
+# A processor that touches one word, as `PROCESSOR` of pform.py: the program's third argument is that of `+touch=`, or empty. The clocks in it count
+# only with `timed`; without it, time in this C only orders things. The access comes between two calls of `eng_run`: after the one that took the N-th job, so its claims are there and its
 # copy is not over; or after the one that gave the N-th `done`.
-PROCESSOR = """static struct {{ int on, on_done, ch, n, write, who; unsigned at; }} cpu;
+PROCESSOR = """static struct {{ int on, on_done, ch, n, write, who, begun; unsigned at, clocks; uint64_t due, state; }} cpu;
 static long taken(int ch) {{
 {taken}
     return -1; }}
 static void processor(void) {{
     if (!cpu.on || (cpu.on_done ? fast[cpu.ch].n_done : taken(cpu.ch)) < cpu.n) return;
+    if (!cpu.begun) {{ cpu.begun = 1; cpu.due = shared.now + (shared.timed ? cpu.clocks : 0); }}
+    if (!sim_mem_until(&shared, &cpu.state, cpu.due)) return;
     cpu.on = 0;
     uint64_t v = 0;
     memcpy(&v, ram.bytes + cpu.at, shared.word);
@@ -125,7 +127,7 @@ static void processor(void) {{
     puts("touched"); }}"""
 CPU_SETUP = """    if (argv[3][0]) {{
         cpu.on = 1; cpu.who = zsp_mem_enter(&shared.m, "the processor");
-        if (sscanf(argv[3], "%d,%d,%d,%*d,%d,%x", &cpu.on_done, &cpu.ch, &cpu.n, &cpu.write, &cpu.at) != 5 || cpu.ch < 0 || cpu.ch >= {channels}
+        if (sscanf(argv[3], "%d,%d,%d,%u,%d,%x", &cpu.on_done, &cpu.ch, &cpu.n, &cpu.clocks, &cpu.write, &cpu.at) != 6 || cpu.ch < 0 || cpu.ch >= {channels}
             || !fast[cpu.ch].job || cpu.at > sizeof(ram) - shared.word) {{ puts("touch: no such access, or not at the job of an accelerator"); return 2; }}
     }}"""
 # With a time in clocks (`timed` of sim_mem.h). Nothing moves any more once no item entered a channel or left through a pin in two calls: then it is the next clock

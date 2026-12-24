@@ -1,14 +1,15 @@
 """Planted conflicts in a whole copy system: each must be reported, with both parties and their bytes, and what looks like one but is none must not.
 
-    python checks/csw/conflicts.py [all] [mix] [detailed] [--side rtl|c] [--mutants]
+    python checks/csw/conflicts.py [all] [mix] [detailed] [--side rtl|c|timed] [--mutants]
 
 Two copy channels on one memory (`copy2-32`), in Verilator and in the generated C. `all`: both are accelerators; `mix`: channel 0 is one and channel 1 is our detailed channel;
 the memory is the shared object (`model/mem_if.sv`). A scene is a few jobs, for some with one word that the processor reads or writes at a chosen time.
 A scene without a conflict must also end with the right memory and statuses.
 `detailed`: the scenes of one channel that need no processor, with the detailed channel and without the object: those said to be fine must give the right
 memory, and that said to be a conflict a wrong one. So the rules are those of the hardware. In Verilator only.
-In the C time only orders things: the processor's word comes while its job is under way, or after its `done`; the clocks in the scene do not count
-(`PROCESSOR` in gruns.py). Two parties conflict there only if they overlap in the order in which the C does things (`C_JOBS`).
+The C runs twice. Without a time (`c`) it only orders things: the processor's word comes while its job is under way, or after its `done`; the clocks in the scene
+do not count (`PROCESSOR` in gruns.py), and two parties conflict only if they overlap in the order in which the C does things (`C_JOBS`).
+With a time (`timed`, see sim_mem.h) the clocks count, and the scenes and planted bugs are all those of Verilator.
 `--mutants` plants bugs in the accelerator's claims; a scene must fail for each. Output: `rundir/csw/conflicts/`."""
 import argparse
 import random
@@ -31,7 +32,7 @@ TWO = (S + 0x400, 0x600, 0x100)
 FAR = (S + 0x800, P + 0x800, 0x100)
 READ, WRITE = 0, 1
 ROOM = 64                       # of the channels with beats, in the C
-SIDES = {"rtl": "Verilator", "c": "C"}
+SIDES = {"rtl": "Verilator", "c": "C", "timed": "C with a time"}
 
 
 def job(n, clocks, kind, addr, ch=0):
@@ -91,7 +92,7 @@ SCENES = {
 }
 SCENES["a channel writes to the part of another"] = ([(S + 0x100, P + 0x100, 0x100)], [], None, {
     "all": (), "mix": (rf"\S*ch0\S* claims {span(P + 0x100, 0x100)} exclusive, but channel 1 holds {span(P, P)} exclusive",)})
-# In the C an accelerator's copy is over one call of `eng_run` after it began, whatever its length, and a detailed channel takes several calls. So with one job
+# In the C without a time an accelerator's copy is over one call of `eng_run` after it began, whatever its length, and a detailed channel takes several calls. So with one job
 # the accelerator is done before channel 1 writes, and in that order there is no conflict. With this many equal jobs it still holds the bytes.
 C_JOBS = {("mix", "two channels write to the same bytes"): 4}
 CLAIM = r"            shared\.claim\([^\n]*\n"
@@ -106,11 +107,11 @@ MUTANTS = {     # all in accel/
     "no-release": ("do_job.sv", r"            shared\.release_\([^\n]*e\.dst[^\n]*\n", ""),
     "source-first": ("take_job.sv", rf"({CLAIM})({CLAIM})", r"\2\1"),
 }
-NOT_IN_C = {"release-early"}    # there `move` never waits, so nobody can see that the claim is gone for a moment
+NOT_IN_C = {"release-early"}    # without a time: there `move` never waits, so nobody can see that the claim is gone for a moment
 
 
 def scene(n, choice, prog, root, side):
-    """What is wrong with a scene, or None. ``prog``: the simulator, or with ``side`` `c` the C program."""
+    """What is wrong with a scene, or None. ``prog``: the simulator, or else the C program."""
     name, (one, two, touch, want) = list(SCENES.items())[n]
     want = want[choice] if isinstance(want, dict) else want
     if side == "c":
@@ -124,17 +125,18 @@ def scene(n, choice, prog, root, side):
     for ch, jobs in enumerate((one, two)):
         (d / f"job{ch}.in").write_text("".join(f"{pack(*zip((*j, tag + 1), JOB)):x}\n" for tag, j in enumerate(jobs)))
     access = f"{','.join(map(str, touch[:5]))},{touch[5]:x}" if touch else ""
-    if side == "c":
+    if side != "rtl":
         said = "\n".join(pform.start_c(d, prog, 1, 0, [access])).splitlines()
     else:
         said = pform.run_rtl(d, prog, 1, 0, [f"+touch={access}"] if touch else [])
+    ext = "rtl" if side == "rtl" else "c"
     said = [x for x in said if not x.startswith("version ")]
     (d / "said").write_text("\n".join(said) + "\n")
     lines = [x for x in said if "CONFLICT" in x]
     if choice == "detailed":
-        wrong = eng["contents"](d, dw, unal, side)
+        wrong = eng["contents"](d, dw, unal, ext)
         return (None if bool(wrong) == bool(want) and not said else f"contents {wrong or 'right'} {said[:1]}")
-    if side == "c":         # with more jobs the same line comes for each
+    if side != "rtl":       # with more jobs the same line comes for each
         lines = list(dict.fromkeys(x[x.index("CONFLICT"):] for x in lines))
     if want:
         missing = [w for w in want if not any(re.search(f"CONFLICT: {w}$", x) for x in lines)]
@@ -142,16 +144,20 @@ def scene(n, choice, prog, root, side):
     if touch and "touched" not in said:
         return f"the processor did nothing: {said[:1]}"
     said = [x for x in said if x != "touched"]
-    return "; ".join(said + eng["contents"](d, dw, unal, side))[:300] or None
+    return "; ".join(said + eng["contents"](d, dw, unal, ext))[:300] or None
 
 
 class Processed(gruns.RunDesign):
     processor = True
 
 
-def program(choice, edit, root):
+class Timed(Processed):
+    timed = True
+
+
+def program(choice, edit, root, side):
     """The C of the system, with a processor."""
-    design = Processed(NAME, edit, room={b: ROOM for b in system.roomy(NAME)}, versions=system.picked(NAME, CHOICES[choice]))
+    design = (Timed if side == "timed" else Processed)(NAME, edit, room={b: ROOM for b in system.roomy(NAME)}, versions=system.picked(NAME, CHOICES[choice]))
     if design.wrong_choice:
         raise SystemExit(f"{choice}: {design.wrong_choice}")
     shutil.rmtree(root, ignore_errors=True)
@@ -162,8 +168,8 @@ def program(choice, edit, root):
 def run(choice, side, mutant=None):
     file, *text = MUTANTS[mutant] if mutant else (None,)
     edit = (f"accel/{file}", *text) if mutant else None
-    root = OUT / ("c" if side == "c" else "") / (mutant or choice)
-    prog = program(choice, edit, root) if side == "c" else pform.build_rtl(NAME, system.in_form(NAME, "pick", CHOICES[choice]), edit)
+    root = OUT / ("" if side == "rtl" else side) / (mutant or choice)
+    prog = program(choice, edit, root, side) if side != "rtl" else pform.build_rtl(NAME, system.in_form(NAME, "pick", CHOICES[choice]), edit)
     todo = [n for n, (one, two, touch, _) in enumerate(SCENES.values()) if choice != "detailed" or not touch and not two]
     if choice == "detailed":
         todo = [n for n in todo if "part of another" not in list(SCENES)[n] and "itself" not in list(SCENES)[n]]
@@ -181,7 +187,7 @@ def main():
     failed = False
     with ThreadPoolExecutor(a.j) as ex:
         sides = [a.side] if a.side else list(SIDES)
-        runs = [(f"{SIDES[s]}, {c}", ex.submit(run, c, s)) for s in sides for c in a.choices if s != "c" or c != "detailed"]
+        runs = [(f"{SIDES[s]}, {c}", ex.submit(run, c, s)) for s in sides for c in a.choices if s == "rtl" or c != "detailed"]
         planted = [(f"{m} in {SIDES[s]}", ex.submit(run, "all", s, m)) for s in sides for m in (MUTANTS if a.mutants else ()) if s != "c" or m not in NOT_IN_C]
         for c, f in runs:
             bad = [(n, why) for n, why in f.result() if why]

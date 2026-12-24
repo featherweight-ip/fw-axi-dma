@@ -318,7 +318,7 @@ Profiles of 8 x 4, 32 bits, long jobs (`perf`, `speed.py --parts`). Nothing was 
   such a module unless its source is marked `(* fw_choice *)`. The mark says that every order it can choose is acceptable. The generator does not check that claim; the comparison of memory and statuses does, by simulation.
 - **Runs can hide a hang.** They give the beat channels more room than the RTL has. A design that hangs for lack of room may finish in C, so hangs are judged
   on the RTL (`checks/hang`) or with the cycle-exact C.
-- **Fast C can miss a conflict** between an accelerator and a detailed channel, because it has an order and no time ([details](#what-to-add-to-the-model)). Run such a mix in Verilator.
+- **Fast C can miss a conflict** between an accelerator and a detailed channel, unless it runs with its time in clocks, and even then some short ones ([details](#what-to-add-to-the-model)). Run such a mix in Verilator before you rely on it.
 - **Simulation starts after reset** in the version in runs; a reset in mid-operation is not modelled there.
 - **The original write engine is a reference for speed only.** It moves the same number of beats, but some contents differ from ours: it sets all strobes on a
   beat with a partial `tkeep` in mid-frame, and reports another length for some transfers. This was not looked into.
@@ -407,12 +407,17 @@ calls it for accelerators and for the detailed memories (`system.py --runs --pic
 both accelerators or one of them beside a detailed channel. The processor writes a source or touches a destination in use, also those of the next job in line; two channels write the
 same bytes, or one reads what the other writes. Touches after `done`, beside a buffer, or reads of a source are not reported. Five planted bugs in the claims are found.
 
-**The generated C reports the same conflicts,** in the same words (the same command runs both). But fast C has an order, not a time, so it can report only what overlaps in that order:
-- A processor touch while a job is under way, or after `done`, is judged as in Verilator. "20 clocks later" has no meaning there.
-- An accelerator's copy is over one round of the C after it began, whatever its length. A detailed channel that writes the same bytes some rounds later meets no claim any more,
-  and nothing is reported. In Verilator the one-job form of this scene is reported; in C the accelerator needs several jobs in a row for it. **So a C run without a report does not prove
-  that software is free of conflicts between an accelerator and a detailed channel;** run such a mix in Verilator. In the scenes tried, two accelerators are reported in both.
-- Four of the five planted bugs are found in C. The fifth drops a claim only while the accelerator waits for a memory port, and the C never waits there.
+**The generated C reports the same conflicts,** in the same words (the same command runs both). How much it finds depends on whether it runs with its time in clocks (`timed`, see "Fast C has this time too"):
+
+- **With the time, all scenes and all five planted bugs are found as in Verilator,** also "the processor reads N clocks later", and the accelerator beside a detailed channel with one job each.
+- **Still missed with the time: some short overlaps with a detailed channel,** because the C runs that channel a little too fast. Tried at 79 distances: an accelerator's copy of 64, 256 or 1024 bytes, and a detailed
+  channel that writes into it after a job of its own of growing length. Verilator reports 17 of them, C with the time 14, C without it none. The three missed ones are the last or the last two before the copy ends. For a processor
+  that reads the destination at 194 chosen clocks, C with the time agrees with Verilator each time. No false report was seen.
+- **Without the time, C has only an order.** A processor touch while a job is under way, or after `done`, is judged, but "20 clocks later" has no meaning. An accelerator's copy is over one round of the C after it began,
+  whatever its length, so a detailed channel that writes the same bytes some rounds later meets no claim, unless the accelerator has several jobs in a row. One planted bug, a claim dropped only while the
+  accelerator waits for a memory port, is not found, since this C never waits there.
+
+**So a C run without a report does not prove that software is free of conflicts between an accelerator and a detailed channel.** In the scenes tried, two accelerators are reported in all of them.
 
 - **Jobs of one channel** may write the same bytes, or write where an earlier job reads: they are done in order. But a job that reads what the job before it has yet to write is a conflict:
   wait for `done` first. This is no invention of the model: with two copies of 32 bytes, the detailed channel does read the old bytes. With 256 bytes the write happened to be ahead
@@ -595,7 +600,7 @@ This path starts from Zuspec IR and does not touch any synthesis engine.
 | 3 | Both on the write engine (done: the same two checks, nothing in the generator is special to one engine) | the same checks; no change to the generator that is special to one engine |
 | 4 | Batching, both forms (done, lowest gain 11 times; contents checked by simulation: `checks/csw/pform.py`, `checks/csw/gruns.py`; speed: `checks/csw/speed.py`) | contents unchanged. **Stop and review if one engine gains less than 10 times over Verilator** (the sketch's one channel: 21), taking the best of several copies of the simulator |
 | 5 | (done: `checks/csw/system.py`) The assembly: new blocks and the subsystem top, with separately named channels and selection by `config`; an adapter from AXI pins to channels, so that the `verilog-axi` DMA can take the place of our engines | same memory and statuses for 1, 2, 4 and 8 channels, in Verilator and in C; in Verilator also with the `verilog-axi` DMA in the same place |
-| 6 | (done, with one limit: fast C can miss some conflicts; `checks/csw/conflicts.py`) Transfer level: shared `mem` object with range claims, an accelerator for the copy channel, chosen by `config` | same memory and statuses as burst level at every "done"; planted conflicts are all reported |
+| 6 | (done, with one limit: fast C can miss some conflicts, few of them if it runs with a time; `checks/csw/conflicts.py`) Transfer level: shared `mem` object with range claims, an accelerator for the copy channel, chosen by `config` | same memory and statuses as burst level at every "done"; planted conflicts are all reported |
 | 7 | Measure (done: `checks/csw/speed.py`, `checks/csw/pure.py`; [goal reached against our own subsystem, missed against `verilog-axi`](#what-the-whole-subsystem-gains-measured)) | the table above with generated code. **Goal: 20 times at 8 x 4, burst level** |
 
 Speed is always compared with an optimized Verilator build, both of the same source and of the `verilog-axi` original.
