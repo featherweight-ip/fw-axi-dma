@@ -1,14 +1,16 @@
 # A DMA subsystem as a C software model: design for review
 
-**Status: accepted on 2026-12-23, all seven recommendations included. Steps 1 to 4 are built: both engines, in both forms, run as C
-([gains](#what-the-engines-gain-measured)). Steps 5 to 7 are not started, so everything about several channels, RAMs and arbiters is still an estimate.** The decisions are [at the end](#decisions).
+**Status: accepted on 2026-12-23, all seven recommendations included. All seven steps are built and measured: up to 8 channels and 4 memories run as C, with the same memory
+and statuses as in Verilator. The goal of 20 times is reached against our own subsystem in Verilator, but [missed against the unmodified `verilog-axi` system](#what-the-whole-subsystem-gains-measured),
+where it is 5 to 8 times.** The decisions are [at the end](#decisions).
 
 **Question.** Can the engine sources in this repo, in both forms (P-form processes and G-form guarded actions), also become a C model
 that is much faster than RTL simulation, and how large must the design be for that to show?
 
 **Proposal.** Build a multi-channel copy subsystem: 8 DMA channels, 4 RAMs and the interconnect between them. Sizing says a C model
-can be about 6 times faster than Verilator when it works beat by beat, and about 50 times when it works burst by burst. Those are
-figures from a hand-written sketch of the whole subsystem. For single engines the generated C is now measured: 11 to 43 times.
+can be about 6 times faster than Verilator when it works beat by beat, and about 50 times when it works burst by burst. Those were
+estimates from a hand-written sketch. Generated and measured, at 8 by 4 and burst by burst, it is 5 to 8 times against the RTL of that estimate, and 19 to 34 times against our own subsystem
+in Verilator. Single engines gain 11 to 43 times.
 
 ## The frame: one design assembly, parts at any level
 
@@ -69,6 +71,8 @@ What is missing in `zuspec-be-sw`, by importance:
 this work uses the one in `zuspec-rt-core`.
 
 ## How large, and what to expect
+
+**This section is the estimate made before the work.** What came out is [below](#what-the-whole-subsystem-gains-measured).
 
 Both sides copy 4 KB blocks between RAMs, with all channels always busy unless noted.
 
@@ -151,10 +155,10 @@ of the other guards out by hand made no measurable difference. `GformProgram.clu
 
 ## Two timing levels from one source
 
-| level | promise | how it is checked | expected gain at 8 x 4 | measured, one engine |
-|---|---|---|---|
-| **cycle** (G-form) | the same action in the same cycle as the RTL of the same source | a trace of every channel, cycle by cycle, against Verilator | about 5 times (estimate) | 8 to 11 times |
-| **burst** (both forms) | the same items in the same order on every channel, same memory, same statuses; time is approximate | channel contents, memory and statuses against Verilator; time error is to be reported (not built: the engine checks compare contents only) | 20 to 50 times (sketch) | 11 to 43 times |
+| level | promise | how it is checked | expected gain at 8 x 4 | measured, one engine | measured at 8 x 4: our subsystem with original engines / unmodified `verilog-axi` |
+|---|---|---|---|---|---|
+| **cycle** (G-form) | the same action in the same cycle as the RTL of the same source | a trace of every channel, cycle by cycle, against Verilator | about 5 times (estimate) | 8 to 11 times | 4 to 7 / 1 to 1.5 times |
+| **burst** (both forms) | the same items in the same order on every channel, same memory, same statuses; time is approximate | channel contents, memory and statuses against Verilator; time error is to be reported (not built: the engine checks compare contents only) | 20 to 50 times (sketch) | 11 to 43 times | 20 to 34 / 5 to 8 times |
 
 The cycle level is what makes the G-form lowering trustworthy: any mistake shows as a first differing cycle. The burst level then has a correct
 reference and removes only timing detail. With several channels, approximate time can change who wins an arbiter. So order is compared per
@@ -180,26 +184,95 @@ How many times faster the generated C is than the original `verilog-axi` engine 
 - **Where the time goes** (32 bits, G-form in runs): half of the read side is the data engine, 60% of the write side is `wr_eng`, nearly all in the body of the beat.
   Most of the rest is the test program with its copies at the pins; queues and small modules are under 10% each. Short transfers cost more,
   probably because each starts and ends its own run (not measured separately).
-- **Not measured:** speed with unaligned data, with stalls, and with more than one channel.
+- **Not measured:** single engines with unaligned data or with stalls.
 
 To repeat: `python checks/csw/speed.py --buf 2`.
 
-### What is proved, what is only simulated, what is assumed
+## What the whole subsystem gains, measured
+
+**The goal was 20 times at 8 channels by 4 memories. It depends on what the C is compared with:**
+
+| 8 x 4, `c-gpr` against | 32 bits, long / short | 64 bits, long / short | goal of 20 |
+|---|---|---|---|
+| our subsystem in Verilator, with the original `verilog-axi` engines in it | 34 / 27 | 28 / 20.5 | reached |
+| our subsystem in Verilator, our own source | 30 / 24 | 25 / 18.9 | reached in three of four |
+| **the unmodified `verilog-axi` DMAs and crossbar** | **8 / 6** | **6 / 5** | **missed** |
+
+The third row is the RTL of the [sizing table](#how-large-and-what-to-expect), from which the goal was derived. So measured the way the goal was set, **it is missed by
+a factor of 3 to 4.** The first two rows say what the generated C saves someone who simulates this subsystem; the third what it saves against the
+Verilog that one could have used instead.
+
+**Why the rows differ so much.** Our subsystem is slow in Verilator: with the original engines in it, it takes about 1600 ns per beat at 32 bits, the `verilog-axi` one 350 to 370. Two things multiply:
+- One clock costs about 2.5 times as much (3.3 against 1.3 microseconds). The reason was not looked into. The engines are not it, since they are the same.
+  Candidates are the `rv_if` channels, our arbiters and routers, and the build with `--timing`, which `rv_if` needs.
+- A clock moves fewer beats, 2.2 against 3.6. The jobs differ: ours go between random memories, so some memories idle; in the sizing bench every channel has its own pair.
+
+### 1 to 8 channels
+
+32 bits, time in ns per beat. A beat is one word read, moved and written; all channels' beats count. "Long" copies fill half to all of a channel's
+part of a memory, "short" ones have up to 700 bytes; both stand as long / short.
+
+| channels x memories | original engines in our subsystem | our source | cycle-exact C | fast C, G-form | fast C, P-form | gain over original engines | gain over our source |
+|---|---|---|---|---|---|---|---|
+| 1 x 1 | 154 / 176 | 139 / 148 | 28 / 32 | 14 / 19 | 16 / 18 | 10 / 10 | 9 / 8 |
+| 2 x 1 | 391 / 443 | 326 / 332 | 41 / 52 | 21 / 26 | 20 / 23 | 20 / 19 | 17 / 14 |
+| 4 x 1 | 782 / 850 | 672 / 687 | 75 / 89 | 30 / 32 | 25 / 27 | 31 / 32 | 26 / 26 |
+| 8 x 1 | 1677 / 1703 | 1237 / 1315 | 133 / 154 | 40 / 45 | 29 / 32 | 57 / 53 | 42 / 41 |
+| 1 x 4 | 499 / 618 | 486 / 576 | 72 / 179 | 24 / 31 | 23 / 30 | 22 / 20 | 21 / 19 |
+| 2 x 4 | 597 / 689 | 592 / 640 | 84 / 153 | 29 / 40 | 28 / 36 | 22 / 19 | 21 / 18 |
+| 4 x 4 | 975 / 1009 | 844 / 907 | 128 / 225 | 38 / 48 | 36 / 43 | 27 / 23 | 24 / 21 |
+| 8 x 4 | 1603 / 1638 | 1403 / 1478 | 242 / 326 | 50 / 65 | 47 / 61 | 34 / 27 | 30 / 24 |
+| 8 x 4, 64 bits, unaligned | 1688 / 1672 | 1476 / 1544 | 297 / 388 | 62 / 87 | 60 / 82 | 28 / 20.5 | 25 / 18.9 |
+
+The gains are those of the P-form. Against the unmodified `verilog-axi` system (`pure.py`; 4 KB blocks, aligned; ns per beat):
+
+| channels x memories | 1 x 1 | 2 x 1 | 4 x 1 | 8 x 1 | 1 x 4 | 2 x 4 | 4 x 4 | **8 x 4** | 8 x 4, 64 bits |
+|---|---|---|---|---|---|---|---|---|---|
+| `verilog-axi` | 126 | 203 | 526 | 1143 | 315 | 255 | 222 | **354 to 374** | 381 to 387 |
+| gain, long / short | 8 / 7 | 10 / 9 | 20 / 18 | 39 / 35 | 14 / 10 | 9 / 6 | 6 / 5 | **8 / 6** | 6 / 5 |
+
+- **Conditions.** `RV_BUF` 2, no stalls, all jobs inside the memories. **The host was busy with other work** (load 14 on 16 cores). The 8 x 4 rows, except the cycle-exact C, and the second table
+  are from programs that took turns 3 to 8 times (medians; for short jobs at 2 x 4 and 4 x 4 the best, as the turns differed by up to 40 %). The other rows are the best of
+  2 or 3 copies, one program after another, so single values can be off; one was once off by 50 %.
+- **The 64-bit comparison with `verilog-axi` favours neither side cleanly:** ours handles unaligned data there, the sizing bench does not.
+- **More channels on one memory gain most,** since an RTL clock costs more with each channel while still only one beat moves.
+- **Cycle-exact C** is 3 to 13 times faster than our subsystem with the original engines. Against the unmodified `verilog-axi` system at 8 x 4 it is only 1 to 1.5 times: use it for checking.
+- **One tuning step was taken:** with several memories all inner channels have room for 64 items, not only those of the beats. 4 to 12 % faster at 8 x 4; with one memory no gain, so not done there.
+  The extra room hid one planted bug, so the checks also run with less room.
+- **Accelerators in C have no time.** They need 0.03 to 9 ns per beat, about one `memcpy` per job. That is real copying, but no model of how long the DMA takes, so it is not a gain in this table.
+- **Accelerators in Verilator are not faster** than the detailed channels: the same time or up to 1.5 times more. The reason was not looked into.
+- **Not measured:** speed with stalls, with idle channels, and of mixes with accelerators.
+
+To repeat: `python checks/csw/speed.py copy8m4-32 --buf 2 --copies 2 --only orig rtl-g c-g c-gr c-gpr`; for `verilog-axi` `python checks/csw/pure.py` (its first lines say what to build before).
+
+## What is proved, what is only simulated, what is assumed
 
 - **Proved: nothing about the C.** No formal tool compares it with the RTL.
+- **Proved about the RTL:** the shared parts (arbiters, splitters, memories) never stop for good, for 8 combinations up to 8 x 4 (`checks/hang/share.py --prove`). Assumed there: a stand-in for the copy channel waits
+  at least as much as the real one.
+- **Simulated, the whole subsystem, C against Verilator:** cycle-exact, every channel in every clock; fast C with either form, with a version for each channel, and with accelerators: memory, statuses
+  and contents (`checks/csw/system.py`). A few configurations and seeds, not all combinations.
 - **Simulated, C against Verilator on the same source,** both engines, 32 and 64 bits, aligned and unaligned, random stalls, several seeds: cycle-exact G-form, every
   channel in every clock (`checks/csw/gform.py`); P-form, plain and in runs, and G-form in runs, contents and order per channel (`checks/csw/pform.py`,
   `checks/csw/gruns.py`). Each check also has to catch planted errors in the C. Expressions are compared with Verilator on random values.
 - **Assumed for runs: contents do not depend on time.** For the P-form this follows from the form: `get` and `put` wait, each channel has one producer and one consumer,
-  and nothing can ask whether a channel is empty. A G-form module can ask, so it holds only for modules written that way. Our engines pass; **an arbiter or a
-  module that counts clocks does not qualify,** and the generator does not detect this. Step 5 has arbiters, so it needs an answer.
+  and nothing can ask whether a channel is empty. A G-form module can ask, so it holds only for modules written that way. Our engines pass. **An arbiter does not qualify:** the generator refuses
+  such a module unless its source is marked `(* fw_choice *)`. The mark says that every order it can choose is acceptable. The generator does not check that claim; the comparison of memory and statuses does, by simulation.
 - **Runs can hide a hang.** They give the beat channels more room than the RTL has. A design that hangs for lack of room may finish in C, so hangs are judged
   on the RTL (`checks/hang`) or with the cycle-exact C.
+- **Fast C can miss a conflict** between an accelerator and a detailed channel, because it has an order and no time ([details](#what-to-add-to-the-model)). Run such a mix in Verilator.
 - **Simulation starts after reset** in the version in runs; a reset in mid-operation is not modelled there.
 - **The original write engine is a reference for speed only.** It moves the same number of beats, but some contents differ from ours: it sets all strobes on a
   beat with a partial `tkeep` in mid-frame, and reports another length for some transfers. This was not looked into.
 
-### What this design got wrong
+## What this design got wrong
+
+- **The gain at 8 x 4 is far below the estimate.** Expected was 53 times burst by burst; against the same RTL it is 5 to 8. The RTL's speed was estimated right (11 MB/s then, 11 now). The C was not:
+  the sketch moves 595 MB/s, the generated C 66 to 87. The page called the sketch an upper bound, but a goal of 20 left room for a factor of 2.6, and the factor is 7 to 9. What the
+  sketch leaves out is listed [above](#how-large-and-what-to-expect); how much each part costs was not measured.
+- **A subsystem of our own is not faster in Verilator than `verilog-axi`'s.** That was named as a risk to the gain. The opposite came: ours takes over 4 times as long per beat, which makes the gain over it look larger.
+- **"From 4 channels the gain is steady" is wrong.** It still grows from 4 to 8 channels, and depends as much on the number of memories.
+- **Beat-by-beat C was expected to be about 6 times faster at 8 x 4.** The cycle-exact C is 4 to 7 times faster than our own subsystem, but hardly faster than `verilog-axi`'s.
 
 - **Batching does not need a proof.** The design expected to derive when an action is certain to repeat, and to give up elsewhere. Asking the guards at every beat works for every action,
   and dropping the tests that a proof could have removed gave no measurable gain.
@@ -210,6 +283,8 @@ To repeat: `python checks/csw/speed.py --buf 2`.
   are fixed or refused with the source line.
 
 ## A third level: transfers as claimed copies
+
+Built, in Verilator and in C. The numbers in the first table are the sketch's; the generated accelerators have no time, so they are not comparable with it.
 
 **Can a whole DMA operation be one copy between claimed memory, shared for the source and exclusive for the destination?** For speed, yes.
 For knowledge, not yet: the engines tell us which bytes, but nothing in the model says that nobody else touches them meanwhile.
@@ -442,18 +517,20 @@ This path starts from Zuspec IR and does not touch any synthesis engine.
 | 2 | G-form read engine to C, cycle level (done, and the write engine too: `checks/csw/gform.py`, by simulation) | every channel equal in every cycle, with random stalls |
 | 3 | Both on the write engine (done: the same two checks, nothing in the generator is special to one engine) | the same checks; no change to the generator that is special to one engine |
 | 4 | Batching, both forms (done, lowest gain 11 times; contents checked by simulation: `checks/csw/pform.py`, `checks/csw/gruns.py`; speed: `checks/csw/speed.py`) | contents unchanged. **Stop and review if one engine gains less than 10 times over Verilator** (the sketch's one channel: 21), taking the best of several copies of the simulator |
-| 5 | The assembly: new blocks and the subsystem top, with separately named channels and selection by `config`; an adapter from AXI pins to channels, so that the `verilog-axi` DMA can take the place of our engines | same memory and statuses for 1, 2, 4 and 8 channels, in Verilator and in C; in Verilator also with the `verilog-axi` DMA in the same place |
-| 6 | Transfer level: shared `mem` object with range claims, an accelerator for the copy channel, chosen by `config` | same memory and statuses as burst level at every "done"; planted conflicts are all reported |
-| 7 | Measure | the table above with generated code. **Goal: 20 times at 8 x 4, burst level** |
+| 5 | (done: `checks/csw/system.py`) The assembly: new blocks and the subsystem top, with separately named channels and selection by `config`; an adapter from AXI pins to channels, so that the `verilog-axi` DMA can take the place of our engines | same memory and statuses for 1, 2, 4 and 8 channels, in Verilator and in C; in Verilator also with the `verilog-axi` DMA in the same place |
+| 6 | (done, with one limit: fast C can miss some conflicts; `checks/csw/conflicts.py`) Transfer level: shared `mem` object with range claims, an accelerator for the copy channel, chosen by `config` | same memory and statuses as burst level at every "done"; planted conflicts are all reported |
+| 7 | Measure (done: `checks/csw/speed.py`, `checks/csw/pure.py`; [goal reached against our own subsystem, missed against `verilog-axi`](#what-the-whole-subsystem-gains-measured)) | the table above with generated code. **Goal: 20 times at 8 x 4, burst level** |
 
 Speed is always compared with an optimized Verilator build, both of the same source and of the `verilog-axi` original.
 
 ## Main risks
 
-- **Generated code may be much slower than the sketch,** through struct copies, wide values and small calls. Step 4 found 11 to 43 times for single engines, so this did not stop the work.
-- **Arbiters in runs.** Their results depend on time, so the present way of making runs is not shown to be right for them. They may have to stay cycle by cycle, which costs speed.
+As seen before the work, with what became of each.
+
+- **Generated code may be much slower than the sketch,** through struct copies, wide values and small calls. **It is:** 7 to 9 times slower at 8 x 4. Step 4 found 11 to 43 times for single engines, so this did not stop the work.
+- **Arbiters in runs.** Their results depend on time. Solved by a mark in the source; they run in fast C, and order is compared per channel.
 - **Cycle accuracy depends on `rv_if` details:** both ends hold a buffer, and items are seen a cycle later. The C channel copies this, and the comparison in every cycle passes.
-- **A Verilator model of our own interconnect may be faster than `verilog-axi`'s crossbar,** which would reduce the gain. Step 5 shows it.
+- **A Verilator model of our own interconnect may be faster than `verilog-axi`'s crossbar,** which would reduce the gain. It is slower, see [above](#what-this-design-got-wrong).
 
 ## Decisions
 
