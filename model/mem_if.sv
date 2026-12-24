@@ -20,11 +20,15 @@
 // Order: all calls act immediately (blocking), so two processes that touch the same bytes in the same clock are in no defined order. Parties that
 // claim first and hand over by a channel ("done") never do that; who reads and writes in one process gets its own order.
 //
-// Time of a copy: LATENCY clocks, then one bus word per clock. Each 2**PORT_AW bytes are one RAM, with a read port and a write port that work at
+// Time of a copy: its read takes WORD clocks for each bus word; its write begins LEAD words later (a write burst waits for all its data) and
+// takes as long; LATENCY clocks after that the copy is over. Each 2**PORT_AW bytes are one RAM, with a read port and a write port that work at
 // the same time. A port has a clock of its own, "free from": a job that finds it taken comes after. So that a long job does not hold up a
-// short one, a job takes a port for at most SLICE bytes and then asks again: jobs that compete take turns. The write of a slice begins with its
-// read or later, and the slice is over when both are. Two jobs that ask in the same clock are served in no defined order.
-// Only `busy` uses these clocks: `read` and `write` do not take a port's time.
+// short one, a job takes a port for at most SLICE bytes and then asks again, when its read is over and its write not more than LEAD words
+// behind: jobs that compete take turns. Two jobs that ask in the same clock are served in no defined order.
+// `busy` waits until the copy is over. `move` comes back as soon as the next job of the same party may ask, and says when this one is over
+// (wait with `until_`): so the jobs of one party overlap as in a detailed channel. ROOM is how many may be under way in each party; for the
+// accelerators to respect, nothing here looks at it. Only these two use the ports' clocks: `read` and `write` do not take a port's time.
+// The defaults are fitted to model/system/copy_channel.sv with RV_BUF = 1 (checks/csw/timing.py).
 //
 // The `verilator` comments keep the functions out of line and the loops as loops: otherwise each call becomes thousands of lines of C++.
 `ifndef MEM_IF_SV
@@ -42,10 +46,13 @@ interface mem_if
     parameter int CLAIMS  = 64,    // that can be held at once, by all parties together
     parameter bit STOP    = 1'b1,
     parameter int PORT_AW = 16,    // one RAM is 2**PORT_AW bytes
-    parameter int LATENCY = 16,    // clocks of a copy besides its bus words
-    parameter int SLICE   = 1024   // bytes for which a copy may keep a port
+    parameter int LATENCY = 26,    // clocks from the last word written until a copy is over
+    parameter int WORD    = 2,     // clocks of a bus word at a port
+    parameter int LEAD    = 16,    // words that a copy reads before it writes
+    parameter int ROOM    = 2,     // jobs of one party under way at once
+    parameter int SLICE   = 16 * DW / 8   // bytes for which a copy may keep a port: a burst
 ) (
-    input logic clk                // only for `busy`
+    input logic clk                // only for `busy`, `move`, `until_`
 );
     localparam int STRB  = DW / 8;
     localparam int PORTS = AW > PORT_AW ? 2**(AW - PORT_AW) : 1;
@@ -252,34 +259,53 @@ interface mem_if
         return n;
     endfunction
 
+    // Clocks from the start of a read of so many words to the start of its write.
+    function automatic clocks_t lead(input clocks_t rd_words);
+        return clocks_t'(WORD) * (rd_words > clocks_t'(LEAD) ? clocks_t'(LEAD) : rd_words);
+    endfunction
+
     // Take the two ports for a slice, from the clock `from` on or when they are free; gives the clock in which it is over.
     function automatic clocks_t take(input clocks_t from, input int rd, input int wr, input clocks_t rd_words, input clocks_t wr_words);
         clocks_t rd_at, wr_at;
         rd_at = later(from, rd_free[rd]);
-        wr_at = later(rd_at, wr_free[wr]);
-        rd_free[rd] = rd_at + rd_words;
-        wr_free[wr] = wr_at + wr_words;
+        wr_at = later(rd_at + lead(rd_words), wr_free[wr]);
+        rd_free[rd] = rd_at + rd_words * clocks_t'(WORD);
+        wr_free[wr] = wr_at + wr_words * clocks_t'(WORD);
         return later(rd_free[rd], wr_free[wr]);
     endfunction
 
-    task automatic busy(input int who, input addr_t dst, input addr_t src, input end_t size);
-        clocks_t until_;
+    task automatic until_(input clocks_t t);
+        while (now < t) @(posedge clk);
+    endtask
+
+    task automatic move(input int who, input addr_t dst, input addr_t src, input end_t size, output clocks_t over);
         end_t    done, n;
+        clocks_t reads, end_;
+        int      rd;
         bit      ok_s, ok_d;
         start();
+        over = now;
         ok_s = inside_mem(who, src, size);
         ok_d = inside_mem(who, dst, size);
         if (ok_s && ok_d) begin
-            until_ = now + clocks_t'(LATENCY);
-            while (now < until_) @(posedge clk);
             done = '0;
+            end_ = now;
             while (done < size) begin
-                n = slice(addr_t'(dst + done), addr_t'(src + done), size - done);
-                until_ = take(now, port(addr_t'(src + done)), port(addr_t'(dst + done)), words(src, done, n), words(dst, done, n));
-                while (now < until_) @(posedge clk);
-                done = done + n;
+                n     = slice(addr_t'(dst + done), addr_t'(src + done), size - done);
+                rd    = port(addr_t'(src + done));
+                reads = words(src, done, n);
+                end_  = take(now, rd, port(addr_t'(dst + done)), reads, words(dst, done, n));
+                done  = done + n;
+                until_(later(rd_free[rd] + clocks_t'(LEAD * WORD), end_) - clocks_t'(LEAD * WORD));
             end
+            over = end_ + clocks_t'(LATENCY);
         end
+    endtask
+
+    task automatic busy(input int who, input addr_t dst, input addr_t src, input end_t size);
+        clocks_t over;
+        move(who, dst, src, size, over);
+        until_(over);
     endtask
 
     function automatic bit [DW-1:0] read(input int who, input addr_t addr);
@@ -316,6 +342,6 @@ interface mem_if
         mem[AW'(addr)] = v;
     endfunction
 
-    modport user (import enter, import claim, import release_, import copy, import busy, import read, import write);
+    modport user (import enter, import claim, import release_, import copy, import busy, import move, import until_, import read, import write);
 endinterface
 `endif

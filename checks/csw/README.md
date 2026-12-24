@@ -66,3 +66,6 @@ python checks/csw/system.py --seed 1 --runs --mutants   # the C that does many c
 python checks/csw/speed.py sys-32 --only rtl-g c-g c-gr --buf 2 --parts   # speed, and which module takes the time; 10 s
 python checks/csw/speed.py copy2-32 --only rtl-g c-g c-gr c-gpr --buf 2   # speed of the whole copy subsystem; 20 s
 ```
+
+`timing.py` measures how far the time of the accelerator (`system.py --pick accel,memory=object`) is from the detailed copy channel, by size of the job:
+`python checks/csw/timing.py copy-32 copy4m2-32`.

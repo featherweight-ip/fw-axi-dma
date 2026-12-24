@@ -37,10 +37,16 @@ MUTANTS = {
     "goes-on": ("if (STOP) $fatal", "if (0) $fatal"),
 }
 TIME_MUTANTS = {   # looked for with tb_busy.sv only
-    "no-latency": ("until_ = now + clocks_t'(LATENCY);", "until_ = now;"),
+    "no-latency": ("over = end_ + clocks_t'(LATENCY);", "over = end_;"),
     "read-port-free": ("rd_at = later(from, rd_free[rd]);", "rd_at = from;"),
-    "write-port-free": ("wr_at = later(rd_at, wr_free[wr]);", "wr_at = rd_at;"),
-    "write-before-read": ("wr_at = later(rd_at, wr_free[wr]);", "wr_at = later(from, wr_free[wr]);"),
+    "write-port-free": ("wr_at = later(rd_at + lead(rd_words), wr_free[wr]);", "wr_at = rd_at + lead(rd_words);"),
+    "write-before-read": ("wr_at = later(rd_at + lead(rd_words), wr_free[wr]);", "wr_at = later(from + lead(rd_words), wr_free[wr]);"),
+    "no-lead": ("wr_at = later(rd_at + lead(rd_words), wr_free[wr]);", "wr_at = later(rd_at, wr_free[wr]);"),
+    "lead-of-short": ("(rd_words > clocks_t'(LEAD) ? clocks_t'(LEAD) : rd_words)", "clocks_t'(LEAD)"),
+    "read-word": ("rd_at + rd_words * clocks_t'(WORD)", "rd_at + rd_words"),
+    "write-word": ("wr_at + wr_words * clocks_t'(WORD)", "wr_at + wr_words"),
+    "ask-late": ("end_) - clocks_t'(LEAD * WORD)", "end_)"),
+    "ask-early": ("until_(later(rd_free[rd] + clocks_t'(LEAD * WORD), end_) - clocks_t'(LEAD * WORD));", "until_(rd_free[rd]);"),
     "ports-together": ("rd_at = later(from, rd_free[rd]);", "rd_at = later(later(from, rd_free[rd]), wr_free[wr]);"),
     "end-of-write": ("return later(rd_free[rd], wr_free[wr]);", "return wr_free[wr];"),
     "end-of-read": ("return later(rd_free[rd], wr_free[wr]);", "return rd_free[rd];"),
@@ -51,7 +57,7 @@ TIME_MUTANTS = {   # looked for with tb_busy.sv only
     "word-twice": ("(end_t'(base) + done + end_t'(STRB - 1)) / end_t'(STRB);", "(end_t'(base) + done) / end_t'(STRB);"),
     "first-word": ("if (done == 0) first = end_t'(base) / end_t'(STRB);", ""),
     "last-word": ("+ done + n - 1) / end_t'(STRB);", "+ done + n) / end_t'(STRB);"),
-    "ports-swapped": ("take(now, port(addr_t'(src + done)), port(addr_t'(dst + done)),", "take(now, port(addr_t'(dst + done)), port(addr_t'(src + done)),"),
+    "ports-swapped": ("take(now, rd, port(addr_t'(dst + done)), reads,", "take(now, port(addr_t'(dst + done)), rd, reads,"),
 }
 TEXTS = [   # of the scene, in this order
     r"the processor writes 00000118\.\.0000011f, but channel 0 holds 00000100\.\.00000120 shared",

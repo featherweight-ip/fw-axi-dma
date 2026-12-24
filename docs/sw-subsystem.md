@@ -266,10 +266,11 @@ Not there yet: the page table, and C. A conflict ends the run with a line such a
 `CONFLICT: the processor reads 00000220..00000227, but channel 0 holds 00000203..00000223 exclusive`. A copy also needs its own claims: an accelerator that
 forgets one is reported. `python checks/mem/mem.py --mutants` compares random calls with a model that counts per byte, and finds 18 planted bugs.
 
-**How long a copy takes in it:** a fixed delay (`LATENCY`), then one bus word per clock. Each RAM has a read port and a write port that work at the same time,
-and each port has a clock "free from". Jobs that compete for a port take turns of at most `SLICE` bytes (1 KB), so a short job does not wait for all of a long
-one. Checked against clocks worked out by hand for 17 scenes of one to three jobs, with 15 planted bugs found. The delay (16 clocks) and the turns are assumed,
-not yet fitted to the detailed channel; and the port clocks see only accelerators, not the reads and writes of detailed blocks.
+**How long a copy takes in it:** the read takes two clocks per bus word, the write starts 16 words after the read, and the copy is over 26 clocks after the
+last word. The next job of the same channel starts while the last one is still being written, with at most two under way. Each RAM has a read port and a write
+port that work at the same time, and each port has a clock "free from". Jobs that compete for a port take turns of one burst (16 words). These numbers are
+parameters of the object, fitted to the detailed channel with one-item buffers (`RV_BUF` 1). With two-item buffers a word should take one clock; that is not
+fitted. The rules are checked against clocks worked out by hand, with planted bugs. The port clocks see only accelerators, not the reads and writes of detailed blocks.
 
 **The detailed memories can keep their bytes in it:** `model/object/ram.sv` has the ports and the clocks of `model/system/ram.sv`, but reads and writes the object. A
 `config` rule, `cell ram use object.ram`, chooses it, so the design source does not change. It finds the object by name, as an instance `shared` in the testbench above
@@ -307,8 +308,19 @@ config fast;  design work.copy_system;  cell rv_if use work.rv_if;  cell copy_ch
 `shared`, as the memories do; it needs no `ID`, since the object gives it a number (`enter`), and its instance path stands in the messages; and it clears the low
 address bits where the aligned engines do. `python checks/csw/system.py copy4m2-32 --pick accel,memory=object --mutants` compares it with the detailed channels:
 every `done`, the bytes at the destination when `done` comes, and the memory at the end are the same, for up to 8 channels and 4 memories. The jobs are random, but
-those with an end outside the memory are left out: there the accelerator stops the run. Five planted bugs and a config without the memory rule are found. Its timing
-error is not measured yet, and fast beside detailed channels is tried in one configuration only.
+those with an end outside the memory are left out: there the accelerator stops the run. Five planted bugs and a config without the memory rule are found. Fast beside
+detailed channels is tried in one configuration only.
+
+**How far its time is off:** `python checks/csw/timing.py copy4m2-32` runs both and compares the clocks of `done`. Random jobs of up to 1 KB, no stalls; fitted
+on seed 1, and seed 2 (1 and 4 channels) gives about the same:
+
+| Channels, memories | Last `done` of a channel | One job, mean error without sign |
+|---|---|---|
+| 1, 1 | within 1 % | 0 to 6 %, by size |
+| 4, 2 | -11 to +3 % | 20 to 63 % |
+| 8, 4 | -4 to +10 % | 37 to 79 % |
+
+So use it for the time of a whole workload, not for the latency of one job among others. Before the fit it was up to twice too fast: it took one clock per word.
 
 **The form is P-form plus a memory port.** The same generator handles it, and only the few `mem` operations are new, in the runtime. It is just as
 useful for blocks without a detailed version yet.

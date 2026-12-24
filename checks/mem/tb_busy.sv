@@ -39,7 +39,26 @@ module tb_busy;
     always_ff @(posedge clk) t <= t_clear ? 0 : t + 1;
     logic t_clear = 1'b1;
 
-    mem_if #(.AW(18), .DW(32), .PARTIES(J), .STOP(1'b0), .PORT_AW(16), .LATENCY(10), .SLICE(1024)) o (.clk(clk));
+    mem_if #(.AW(18), .DW(32), .PARTIES(J), .STOP(1'b0), .PORT_AW(16), .LATENCY(10), .WORD(1), .LEAD(0), .SLICE(1024)) o (.clk(clk));
+
+    // `move` with a lead: 10 clocks of latency, 2 clocks for a word, the write 16 words behind the read, turns of 256 bytes = 128 clocks.
+    mem_if #(.AW(18), .DW(32), .PARTIES(J), .STOP(1'b0), .PORT_AW(16), .LATENCY(10), .WORD(2), .LEAD(16), .SLICE(256)) p (.clk(clk));
+    task automatic lead_scene(input string what, input bit [31:0] dst, src, input int len, asks, over, input bit [31:0] dst2, src2, input int len2, asks2, over2);
+        bit [63:0] from, over_;
+        repeat (2000) @(posedge clk);       // all ports are free again
+        from = p.now;
+        p.move(0, dst, src, 33'(len), over_);
+        if (int'(p.now - from) != asks || int'(over_ - from) != over) begin
+            bad++;
+            $display("BAD %s: the first may ask again at %0d and is over at %0d, expected %0d and %0d", what, p.now - from, over_ - from, asks, over);
+        end
+        p.move(0, dst2, src2, 33'(len2), over_);
+        if (int'(p.now - from) != asks2 || int'(over_ - from) != over2) begin
+            bad++;
+            $display("BAD %s: the second may ask again at %0d and is over at %0d, expected %0d and %0d", what, p.now - from, over_ - from, asks2, over2);
+        end
+        n_scenes++;
+    endtask
 
     job_t jobs [J];
     int   t_end [J];
@@ -97,6 +116,20 @@ module tb_busy;
         scene("read waits",        '{0, 32'h10000, 32'h00000, 1024, 266}, '{1, 32'h20000, 32'h08000, 1024, 522}, '{2, 32'h28000, 32'h30000, 1024, 778});
         // Three on one port: A 10, B 266, C 522, A 778, B 1034, C 1290 .. 1546.
         scene("three in turn",     '{0, 32'h10000, 32'h00000, 2048, 1034}, '{1, 32'h20000, 32'h04000, 2048, 1290}, '{2, 32'h30000, 32'h08000, 2048, 1546});
+
+        //                                 dst       src       bytes asks over   the same for the next job
+        // Reads 0..8, writes 8..16; the next one reads 8..16, writes 16..24.
+        lead_scene("short ones overlap",  32'h10000, 32'h00000, 16,   8,   26,  32'h10100, 32'h00100, 16,  16,  34);
+        // Turns at 0 and 128: reads until 256, writes 32..160 and 160..288. The next one reads 256..258, writes 2 words, 288..292; it asks 32 before that.
+        lead_scene("long before short",   32'h10000, 32'h00000, 512, 256, 298,  32'h10202, 32'h00200, 4,  260, 302);
+        // The same, but the short one writes to another RAM: 258..260.
+        lead_scene("another RAM",         32'h10000, 32'h00000, 512, 256, 298,  32'h20000, 32'h00200, 4,  258, 270);
+        // Reads 0..2, writes 2 words from 2 on, until 6. The next one reads 2..4, writes 6..8.
+        lead_scene("target unaligned, 2", 32'h10002, 32'h00000, 4,    2,   16,  32'h10010, 32'h00010, 4,   4,  18);
+        // Reads 2 words, 0..4, writes 1 from 4 on, until 6; the next may ask at 4, when the read is over.
+        lead_scene("source unaligned, 2", 32'h10000, 32'h00002, 4,    4,   16,  32'h10010, 32'h00010, 4,   6,  18);
+        // The read port is free at 8 for the third RAM's reader too: reads 0..8, writes 8..16.
+        lead_scene("nothing shared",      32'h10000, 32'h00000, 16,   8,   26,  32'h30000, 32'h20000, 16,  16,  34);
 
         @(posedge clk);
         from = int'($time);
