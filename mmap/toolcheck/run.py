@@ -12,6 +12,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE.parent))
+sys.path.append(str(REPO))
+from chanlib import RV_IF  # noqa: E402
 from regions import regions  # noqa: E402
 
 SV = HERE / "probe.sv"
@@ -100,7 +102,7 @@ def mapper_localparam(form, d):
 def module_mapper(form, d, defs):
     from fw.hdl.fe.sv.pform import _simple_type
     from zuspec.fe.sv.module_mapper import ModuleMapper
-    ast, c = elaborate(form, "`define WITH_RV_IF\n" + defs, [REPO / "model/rv_if.sv"])
+    ast, c = elaborate(form, "`define WITH_RV_IF\n" + defs, [RV_IF])
     top = next(i for i in c.getRoot().topInstances if i.name == "gtop")
     inst = next(m for m in top.body if m.kind == ast.SymbolKind.Instance and m.name == "g")
     mm = ModuleMapper(_simple_type)

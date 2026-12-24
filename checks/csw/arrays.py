@@ -23,11 +23,11 @@ import gform
 import gruns
 import pform
 import system
-from pform import AW, ENGINES, ROOT, items, run_c, run_rtl
+from pform import AW, ENGINES, LIB, ROOT, items, run_c, run_rtl
 
 OUT = ROOT / "rundir/csw/arrays"
 CHW, DW = 3, 32
-FILES = ["rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv", "system/ar_arb.sv", "system/aw_arb.sv",
+FILES = [LIB, "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv", "system/ar_arb.sv", "system/aw_arb.sv",
          "system/r_route.sv"]
 MUTANTS = {
     **system.ARRAYS,

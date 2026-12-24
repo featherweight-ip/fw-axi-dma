@@ -32,6 +32,8 @@ OUT = ROOT / "rundir/ppa/lower"
 os.environ.setdefault("IVPM_PACKAGES", str(ROOT / "packages"))      # where the front end finds fw-hdl-spec
 for _p in ("zuspec-synth/src", "fw-hdl-fe-sv/python"):     # import the tools from there too, also when it is another folder
     sys.path.insert(0, str(Path(os.environ["IVPM_PACKAGES"]).resolve() / _p))
+sys.path.append(str(ROOT))
+from chanlib import RV_IF  # noqa: E402
 MODS = {"rd": ("rd_addr", "rd_cmd_chan", "rd_data", "rd_eng_top"), "wr": ("wr_eng", "wr_sts_chan", "wr_sts", "wr_eng_top")}
 LEAD_DEPTH = ("rd_addr.ar=2;rd_addr.desc=0h:len;rd_data.cmd=0;wr_eng.desc=0h:len;wr_sts.b=0;wr_sts.ent=0;wr_eng.axis=0;wr_eng.w=2;"
               "rd_data.r=0;rd_data.axis=2;rd_addr.cmd=0c;wr_sts.sts=0c;rd_data.axis=1p;wr_eng.w=1p;rd_addr.ar=0s;wr_eng.aw=0s")
@@ -99,7 +101,7 @@ def lower(variant, side, dw=32, aw=16, unal=False):
     form, opts = variant_of(variant)
     d, w = folder(variant, dw, aw, unal) / side, folder(variant, dw, aw, unal) / f"{side}.work"
     top = MODS[side][-1]
-    srcs = [ROOT / "model/rv_if.sv", ROOT / f"model/{top}_types_pkg.sv", *(ROOT / f"model/{form}/{m}.sv" for m in MODS[side])]
+    srcs = [RV_IF, ROOT / f"model/{top}_types_pkg.sv", *(ROOT / f"model/{form}/{m}.sv" for m in MODS[side])]
     defs = {"DW": str(dw), "AW": str(aw), **({"UNAL": "1"} if unal else {})}
     kw = options(side, opts)
     key = hashlib.sha256("\0".join([tools(), repr((defs, kw)), *(f.read_text() for f in srcs)]).encode()).hexdigest()

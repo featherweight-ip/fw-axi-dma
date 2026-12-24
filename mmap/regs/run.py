@@ -20,11 +20,11 @@ sys.path.insert(0, str(HERE.parent))
 import harness  # noqa: E402
 import irq  # noqa: E402
 from extract import extract  # noqa: E402
-from harness import LIB, REPO, RTL, VENDOR, map_text, need, sh, simulate  # noqa: E402
+from harness import LIB, REPO, RTL, RV_IF, VENDOR, map_text, need, sh, simulate  # noqa: E402
 from reach import dump, look, reach  # noqa: E402
 
 OUT = REPO / "rundir/mmap/regs"
-BLOCK = [str(REPO / "model/rv_if.sv"), *LIB[:2], str(HERE / "dma_regs.sv")]
+BLOCK = [str(RV_IF), *LIB[:2], str(HERE / "dma_regs.sv")]
 # Written down a second time, so that the check does not compare the map with itself. START cannot be read.
 READS = {0x00, 0x04, 0x08, 0x10, 0x14}
 WRITES = READS | {0x0c}

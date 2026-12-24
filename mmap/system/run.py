@@ -18,12 +18,12 @@ sys.path.insert(0, str(HERE.parent))
 import harness  # noqa: E402
 from extract import End, Link, LocalMap, LocalMaps, Region, extract  # noqa: E402
 from reach import dead_ends, dump, look, reach as reaches  # noqa: E402
-from harness import LIB, REPO, RTL, VENDOR, need, sh, simulate  # noqa: E402
+from harness import LIB, REPO, RTL, RV_IF, VENDOR, need, sh, simulate  # noqa: E402
 
 OUT = REPO / "rundir/mmap/system"
 MODEL = REPO / "model"
 SYSTEM = [*LIB, *VENDOR, str(RTL / "axi_dma.v"), str(HERE / "cpu_driver.sv"), str(HERE / "system.sv")]
-G_FORM = [str(MODEL / f) for f in """rv_if.sv rd_eng_top_types_pkg.sv gform/rd_addr.sv gform/rd_cmd_chan.sv gform/rd_data.sv
+G_FORM = [str(RV_IF)] + [str(MODEL / f) for f in """rd_eng_top_types_pkg.sv gform/rd_addr.sv gform/rd_cmd_chan.sv gform/rd_data.sv
     gform/rd_eng_top.sv shell/axi_dma_rd_shell.v wr_eng_top_types_pkg.sv gform/wr_eng.sv gform/wr_sts_chan.sv gform/wr_sts.sv
     gform/wr_eng_top.sv shell/axi_dma_wr_shell.v""".split()]
 # DMA -> its files and macros

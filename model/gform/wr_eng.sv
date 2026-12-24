@@ -1,4 +1,4 @@
-// Write engine, AW + W side, G-form on the library rv_if (model/rv_if.sv).
+// Write engine, AW + W side, G-form on the library rv_if (modules/rv_if.sv in fw-hdl-spec).
 // Same function as model/pform/wr_eng.sv (maths and the early-tlast gap are described there).
 // The descriptor is held in desc until popped (lock-out); AW(k+1) waits for fin of W(k) (data);
 // W(k) starts when AW(k) is loaded, not when it is taken (AXI).

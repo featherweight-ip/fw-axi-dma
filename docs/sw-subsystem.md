@@ -37,13 +37,13 @@ What follows from this:
 | | what it is | today |
 |---|---|---|
 | **Zuspec** | the meaning: what a channel, an action, a choice, a claim and a protocol guarantee at each level, and how the levels relate | held in the IR's node types and the code that reads them. `zuspec-ir-core/docs` has no page that states it |
-| **On-ramps and off-ramps** | languages in and out: SystemVerilog modules, fw-hdl classes, Python, PSS; SystemVerilog, C and Python. Each language has its own library for the shared elements | several exist. In SystemVerilog the module form has no home: `rv_if` lives in this repo, with separate definitions in the tests of several packages |
+| **On-ramps and off-ramps** | languages in and out: SystemVerilog modules, fw-hdl classes, Python, PSS; SystemVerilog, C and Python. Each language has its own library for the shared elements | several exist. In SystemVerilog the module form is `rv_if` in `fw-hdl-spec`; the tests of several packages still have definitions of their own |
 | **Tools on the IR** | lower, lift, compare, and answer questions: area and speed, hangs, address map | the parts exist, several only as scripts in this repo that know this design's names |
 
 Every transform states which relation it keeps: same cycles, same items in order, or same memory and statuses at each "done" ([integration.md](integration.md)). That is
 what lets people combine steps into their own flows.
 
-The SystemVerilog library, `rv_if` included, goes to `fw-hdl-spec`, after the step 4 review and before step 5. The meaning of its elements goes to Zuspec, because the other
+The SystemVerilog library goes to `fw-hdl-spec`; `rv_if` is there (`modules/rv_if.sv`). The meaning of its elements goes to Zuspec, because the other
 languages share it. How this relates to earlier work: [prior-art.md](prior-art.md).
 
 ## What we had at the start

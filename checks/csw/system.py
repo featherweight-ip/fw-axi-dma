@@ -64,7 +64,7 @@ import pick
 from gform import GDesign, build_rtl, prepare, run
 import syscopy  # noqa: F401  adds its entry to ENGINES
 import syswr
-from pform import AW, ENGINES, config, items, pack, report, run_c, run_rtl, split, transfers
+from pform import AW, ENGINES, LIB, config, items, pack, report, run_c, run_rtl, split, transfers
 from syswr import MEM       # bytes, at address 0; outside there is nothing
 
 FIELDS = (AW, 20, 8, 8, 8, 1)       # rd_desc_t: addr, len, tag, id, dest, user
@@ -93,7 +93,7 @@ def count(stim, dw):
 
 ENGINES["sys"] = dict(count=count, speed={"long": dict(big=(True, True)), "short": dict(n=2000, big=(False, False))},    # for `speed.py`
     top="rd_sys2", stimulus=stimulus, memories=["ram.mem"], beats=["r0", "r1", "axis0", "axis1", "mem_r"], files=[
-    "rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv", "pform/rd_addr.sv", "gform/rd_cmd_chan.sv", "pform/rd_data.sv",
+    LIB, "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv", "pform/rd_addr.sv", "gform/rd_cmd_chan.sv", "pform/rd_data.sv",
     "system/ar_arb2.sv", "system/ram_rd.sv", "system/r_route2.sv", "system/rd_sys2.sv"])
 # The same made of levels: other files, and the channels to the memory are an array.
 ENGINES["syslev"] = {**ENGINES["sys"], "top": "rd_sys2_levels", "beats": ["r[0]", "r[1]", "axis0", "axis1", "mem_r"],

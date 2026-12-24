@@ -109,5 +109,5 @@ None of these disturbs steps 1 to 4, which are running.
 1. **Protocol as a unit:** a bundle of channels with its rules and its level map, AXI first. It replaces the hand-written AXI list in `checks/hang`. This is the largest gap.
 2. **Choice as a declared construct,** used by the arbiters of step 5.
 3. **Recording in the channel, one trace format, one comparison tool** with the three relations. `checks/csw` compares every channel already and is the place to start.
-4. **`LIFT` in `rv_if`** when it moves to `fw-hdl-spec`.
+4. **`LIFT` in `rv_if`,** which is in `fw-hdl-spec` now, without `LIFT`.
 5. **A check that a G-form module does not depend on timing,** from `rules/stream.py`. Where it fails, the module needs a declared choice or stays unlifted.

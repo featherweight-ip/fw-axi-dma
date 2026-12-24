@@ -16,10 +16,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-sys.path[:0] = [str(HERE), str(ROOT / "checks/hang")]
+sys.path[:0] = [str(HERE), str(ROOT / "checks/hang"), str(ROOT)]
 
 import hang                                                 # noqa: E402
 import pyslang                                              # noqa: E402
+from chanlib import RV_IF                                   # noqa: E402
 from load import load, top_instance                         # noqa: E402
 from match import fill, find                                # noqa: E402
 from skeleton import Unsupported, skeleton                  # noqa: E402
@@ -203,7 +204,7 @@ class Design:
         side = self.path.name.split("_")[0]
         self.top = f"{side}_eng_top"
         model = ROOT / "model"
-        self.files = [model / "rv_if.sv", model / f"{self.top}_types_pkg.sv"] \
+        self.files = [RV_IF, model / f"{self.top}_types_pkg.sv"] \
             + sorted({f.name: f for d in (model / "gform", self.path.parent) for f in d.glob(f"{side}_*.sv")}.values())
         self.text = self.path.read_text()
 

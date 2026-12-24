@@ -21,6 +21,8 @@ from skeleton import Unsupported, skeleton
 
 HERE = Path(__file__).resolve().parent
 MODEL = HERE.parent.parent / "model"
+sys.path.append(str(MODEL.parent))
+from chanlib import RV_IF  # noqa: E402
 Edge = collections.namedtuple("Edge", "src dst lag hard why chan")      # lag = (transactions back, position back)
 ANY = -10**6            # position lag: may be any item of the transaction, also a later one
 
@@ -290,7 +292,7 @@ case("rd-mut-pace", "hang", "G-form mutant: the command waits until the ARs are 
 def read(k, swap=None, defines=None):
     """swap: {file name: path}, used in place of the case's own file of that name."""
     d = MODEL / k["src"]
-    files = [MODEL / "rv_if.sv", MODEL / f"{k['top']}_types_pkg.sv"] + [
+    files = [RV_IF, MODEL / f"{k['top']}_types_pkg.sv"] + [
         (swap or {}).get(f"{m}.sv", d / f"{m}.sv") for m in k["mods"] + [k["top"]]]
     return load(files, k["top"], {"RV_BUF": k["buf"], **({"UNAL": 1} if k.get("unal") else {}), **(defines or {})}, k.get("edit"))
 

@@ -22,6 +22,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.append(str(ROOT))
+from chanlib import RV_IF  # noqa: E402
 PKG = Path(os.environ.get("IVPM_PACKAGES", ROOT / "packages")).resolve()
 LIB = PKG / "openroad-pdk-sky130/sky130hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib"
 STA = PKG / "openroad-bin/bin/sta"
@@ -113,7 +115,7 @@ def files(side, swap):
     types = f"{side}_eng_top_types_pkg"     # a lowered engine brings its own
     if len(new) != len(swap) or not new.keys() <= {types, *MODS[side]}:
         raise SystemExit(f"cannot use these files together in the {side} engine: {', '.join(map(str, swap))}")
-    return [ROOT / "model/rv_if.sv", new.get(types, ROOT / f"model/{types}.sv"),
+    return [RV_IF, new.get(types, ROOT / f"model/{types}.sv"),
             *(new.get(m, G / f"{m}.sv") for m in MODS[side])]
 
 

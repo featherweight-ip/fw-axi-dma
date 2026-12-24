@@ -1,4 +1,4 @@
-// Write engine, AW + W side, G-form on the library rv_if (model/rv_if.sv).
+// Write engine, AW + W side, G-form on the library rv_if (modules/rv_if.sv in fw-hdl-spec).
 // Before form for the overlap rule (--at beat): `plan` cuts the burst, `issue_aw` sends its AW, `beat` waits for that.
 // Split by hand from model/gform/wr_eng.sv, which does the first two in one action.
 // Same function as model/pform/wr_eng.sv (maths and the early-tlast gap are described there).

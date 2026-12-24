@@ -5,7 +5,7 @@ Jobs that are under way together must not overlap, also those of different chann
 So every source is in the upper half of the memory, which nothing writes, and the destinations of each channel are in its own part of
 the lower half; or either is outside the memory. With several memories see `between`. `contents` computes the memory at the end and every `done` from the jobs and the
 first memory alone."""
-from pform import AW, ENGINES, items, pack, split, transfers
+from pform import AW, ENGINES, LIB, items, pack, split, transfers
 
 MEM = 1 << 16       # bytes of each memory, the first at address 0 (`MEM_AW` of ram); outside, reads give 0 and nothing is stored
 HALF = MEM // 2
@@ -228,7 +228,7 @@ ENGINES.update({"copy" + (f"{n}m{m}" if m > 1 else str(n) if n > 1 else ""): dic
            *(f"{c}{i}[{k}]" for i in range(m) if m > 1 for k in range(n) for c in "rw")],     # between splitters and arbiters
     few=few_items(n, m) if m > 1 else [],
     mixed=[f"{x}_w" for x in names(m)] if n > 1 else [],       # its beats have no number of the channel
-    files=["rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv",
+    files=[LIB, "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv",
            "pform/rd_addr.sv", "gform/rd_cmd_chan.sv", "pform/rd_data.sv", "pform/wr_eng.sv", "gform/wr_sts_chan.sv", "pform/wr_sts.sv",
            "pform/copy_start.sv", "pform/copy_done.sv", "system/rd_front.sv", "system/rd_engine.sv", "system/wr_engine.sv",
            "system/copy_ctl.sv", "system/copy_channel.sv", "system/ar_arb.sv", "system/aw_arb.sv", "system/burst_hold.sv", "system/r_route.sv", "system/ram.sv",

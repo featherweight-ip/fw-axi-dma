@@ -8,7 +8,8 @@ what may I change, where did it go wrong. It is the vehicle for a demo, and `axi
 |---|---|
 | `model/gform/` | the engines as named guarded actions on ready/valid channels (the main source) |
 | `model/pform/` | the same engines as sequential processes with blocking `get`/`put` |
-| `model/rv_if.sv`, `model/*_types_pkg.sv` | the channel library and the item types, shared by both forms |
+| `model/*_types_pkg.sv` | the item types, shared by both forms |
+| `packages/fw-hdl-spec/modules/rv_if.sv` | the channel library `rv_if`, shared by both forms (path for the scripts: `chanlib.py`) |
 | `model/shell/` | the original's pins around our engines, so its `axi_dma.v` takes them unchanged |
 | `bench/` | one AXI bench for the original and both forms |
 | `checks/csw/` | the engines as C against their RTL, item by item ([README](checks/csw/README.md)) |

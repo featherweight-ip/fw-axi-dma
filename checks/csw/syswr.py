@@ -2,7 +2,7 @@
 
 The jobs of each engine stay in its own half of the memory, or outside the memory, because the order in which two engines store is free.
 `contents` computes the memory at the end and every status from the jobs and the frames alone."""
-from pform import AW, ENGINES, items, split, write_bursts, write_stimulus
+from pform import AW, ENGINES, LIB, items, split, write_bursts, write_stimulus
 
 MEM = 1 << 16       # bytes, at address 0 (`MEM_AW` of ram_wr); outside nothing is stored
 HALF = MEM // 2
@@ -82,5 +82,5 @@ MUTANTS = {
 
 ENGINES["syswr"] = dict(
     top="wr_sys2", stimulus=stimulus, contents=contents, mutants=MUTANTS, memories=["ram.mem"], beats=["axis0", "axis1", "w[0]", "w[1]", "mem_w"], mixed=["mem_w"],
-    files=["rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv", "pform/wr_eng.sv", "gform/wr_sts_chan.sv", "pform/wr_sts.sv",
+    files=[LIB, "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv", "pform/wr_eng.sv", "gform/wr_sts_chan.sv", "pform/wr_sts.sv",
            "system/wr_engine.sv", "system/aw_arb.sv", "system/ram_wr.sv", "system/r_route.sv", "system/wr_sys2.sv"])

@@ -37,6 +37,9 @@ from zuspec.fe.sv.module_mapper import ModuleMapper
 from zuspec.fe.sv.type_mapper import TypeMapper
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT))
+from chanlib import RV_IF  # noqa: E402
+LIB = str(RV_IF)        # first in the "files" of each entry of ENGINES; the others are under model/
 OUT = ROOT / "rundir/csw/pform"
 AW = 32
 
@@ -124,10 +127,10 @@ def write_stimulus(rng, dw, unal, n=250, big=True, zero=.03, place=lambda addr, 
 
 ENGINES = {
     "rd": dict(top="rd_eng_top", stimulus=read_stimulus,
-               files=["rv_if.sv", "rd_eng_top_types_pkg.sv", "pform/rd_addr.sv", "pform/rd_cmd_chan.sv",
+               files=[LIB, "rd_eng_top_types_pkg.sv", "pform/rd_addr.sv", "pform/rd_cmd_chan.sv",
                       "pform/rd_data.sv", "pform/rd_eng_top.sv"]),
     "wr": dict(top="wr_eng_top", stimulus=write_stimulus,
-               files=["rv_if.sv", "wr_eng_top_types_pkg.sv", "pform/wr_eng.sv", "pform/wr_sts_chan.sv",
+               files=[LIB, "wr_eng_top_types_pkg.sv", "pform/wr_eng.sv", "pform/wr_sts_chan.sv",
                       "pform/wr_sts.sv", "pform/wr_eng_top.sv"]),
 }
 CONFIGS = [f"{e}-{dw}{u}" for e in ENGINES for dw in (32, 64) for u in ("", "u")]

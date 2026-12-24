@@ -19,11 +19,11 @@ from concurrent.futures import ThreadPoolExecutor
 import gform
 import gruns
 import pform
-from pform import AW, ENGINES, ROOT, items, run_c, run_rtl
+from pform import AW, ENGINES, LIB, ROOT, items, run_c, run_rtl
 
 OUT = ROOT / "rundir/csw/split"
 MEM_AW, DW = 16, 32
-FILES = ["rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/rd_split.sv", "system/wr_split.sv", str(ROOT / "checks/csw/echo.sv")]
+FILES = [LIB, "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/rd_split.sv", "system/wr_split.sv", str(ROOT / "checks/csw/echo.sv")]
 WAITS = r"\(at == idx_t'\(k\) \|\| none\) && "
 MUTANTS = {
     "read-no-wait": ("rd_split.sv", WAITS, ""),

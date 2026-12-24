@@ -22,7 +22,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PKG = Path(os.environ.get("IVPM_PACKAGES", ROOT / "packages"))
 OUT = ROOT / "rundir/bench"
-sys.path.insert(0, str(ROOT / "checks/hang"))
+sys.path[:0] = [str(ROOT / "checks/hang"), str(ROOT)]
+from chanlib import RV_IF  # noqa: E402
 from mutate import EDITS, mutate  # noqa: E402
 
 CFGS = {"dw32": ["-DDW=32"], "dw32u": ["-DDW=32", "-DUNAL"], "dw64": ["-DDW=64"], "dw64u": ["-DDW=64", "-DUNAL"]}
@@ -37,7 +38,7 @@ def sources(design):
     if design == "orig":
         fs += [orig / "axi_dma_rd.v", orig / "axi_dma_wr.v"]
     else:
-        fs += [model / "rv_if.sv"]
+        fs += [RV_IF]
         for side, mods in MODS.items():
             fs += [model / f"{side}_eng_top_types_pkg.sv"] + [model / design / f"{m}.sv" for m in mods]
             fs += [model / f"shell/axi_dma_{side}_shell.v"]

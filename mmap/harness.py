@@ -1,10 +1,13 @@
 """What the checks under mmap/ share: the file lists, and running a tool with its output kept in a log."""
 import re
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+sys.path.append(str(REPO))
+from chanlib import RV_IF  # noqa: E402
 RTL = REPO / "packages/verilog-axi/rtl"
 LIB = [str(REPO / "mmap/lib" / f) for f in ("mmap_pkg.sv", "mmap_lib.sv", "mmap_axi.sv")]
 VENDOR = [str(RTL / f"{m}.v") for m in """axi_crossbar axi_crossbar_wr axi_crossbar_rd axi_crossbar_addr axi_register_wr

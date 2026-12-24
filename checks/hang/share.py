@@ -11,6 +11,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 MODEL = ROOT / "model"
 OUT = ROOT / "rundir/hang/share"
+sys.path.append(str(ROOT))
+from chanlib import RV_IF  # noqa: E402
 PARTS = "ar_arb aw_arb burst_hold r_route ram rd_split wr_split copy_sys".split()
 COUNTERS = ("pwr_q", "prd_q", "cwr_q", "crd_q")       # of rv_if: every action of every part loads or pops
 
@@ -47,7 +49,7 @@ def sources(d, mutant, relations, size):
         text["copy_sys"] = head + (HERE / "relations.svh").read_text() + "endmodule" + tail
     for p in PARTS:
         (d / f"{p}.sv").write_text(text[p])
-    return [MODEL / f for f in ("rv_if.sv", "rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv")] \
+    return [RV_IF] + [MODEL / f for f in ("rd_eng_top_types_pkg.sv", "wr_eng_top_types_pkg.sv", "system/sys_types_pkg.sv")] \
         + [HERE / "channel.sv"] + [d / f"{p}.sv" for p in PARTS]
 
 
