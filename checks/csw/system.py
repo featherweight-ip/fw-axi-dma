@@ -31,6 +31,10 @@ the channels share (`copy4-*`), or in the splitters and memories (`copy4m4-*`).
 G-form in both. The channels inside our engines are left out, and bytes of a write beat that are not stored do not count. `--mutants` plants
 bugs in the adapters around those engines.
 
+`--pick pform,0=orig`: as `--orig`, but a SystemVerilog `config` chooses the version of each channel (`gform`, `pform` or `orig`): here the P-form in
+all and the original in channel 0. The simulator says which one each channel has, and a run fails if that is not the one asked for (`pick.py`).
+`--mutants` plants wrong rules in the config, which Verilator takes without a message; they need channel 0 to differ from the others.
+
 `--runs --pform`: the C of `--runs`, but with the P-form of those blocks, in one program with the G-form arbiters, against the G-form RTL
 as with `--runs`. Every loop over beats must go many beats at a time when its channels have room. `--mutants` plants the bugs of both options,
 and in the generated C those of a process that stops and goes on: waits, its place, what wakes it, what a run keeps."""
@@ -46,6 +50,7 @@ from pathlib import Path
 import gform
 import gruns
 import pform
+import pick
 from gform import GDesign, build_rtl, prepare, run
 import syscopy  # noqa: F401  adds its entry to ENGINES
 import syswr
@@ -145,7 +150,7 @@ FULL_MUTANTS = {
     "not-woken-by-places": ("C", r"(awake_ch0_rd_data \|\|.*?)\(t->c_ch0_data\.news & 2\)", r"\g<1>0"),
 }
 INSIDE = re.compile(r"\.(rd|wr)\.")         # channels inside an engine
-WHO = {"pform": "P-form", "orig": "original"}
+WHO = {"pform": "P-form", "orig": "original", "pick": "chosen"}
 BEATS = re.compile(r"(req_|mem\d?_)?w\d?(\[\d\])?")     # those with write beats, wr_w_t
 SHARED = re.compile(r"mem\d?_(ar|r|aw|b)")        # channels with items of both engines; the number of the engine is on top
 
@@ -318,29 +323,45 @@ def main_runs(a):
     return failed
 
 
-def in_form(name, form):
+def picked(name, text):
+    return pick.parse(text, config(name)[0].get("channels", 1))
+
+
+def in_form(name, form, choice=None):
     """The channels are those of the G-form: outside the blocks both have the same. Those inside our engines the original does not have."""
     design = gruns.RunDesign(name, room={})
     design.form = form
     if form == "orig":
         design.channels = [c for c in design.channels if not INSIDE.search(c.name)]
+    if form == "pick":
+        design.form, design.versions = "gform", picked(name, choice)
+        original = tuple(f"ch{k}." for k, v in enumerate(design.versions) if v == "orig")
+        design.channels = [c for c in design.channels if not (c.name.startswith(original) and INSIDE.search(c.name))]
     return design
 
 
 def in_pform(name, a, seed, sub, rtl, edit=None):
-    """The P-form RTL, or that with the original's engines: (its complaints and differences from the G-form RTL, what is wrong with the contents, counts)."""
+    """The P-form RTL, or that with the original's engines, or with a version for each channel: (its complaints and differences from the G-form RTL, what is wrong with the contents, counts)."""
     x = gruns.prepare(name, options(a, seed), sub)
-    design = in_form(name, a.form)
+    design = in_form(name, a.form, a.pick)
+    if a.pick and edit:         # with a wrong version, the testbench must not look inside the engines: the build would fail before the check
+        design.channels = [c for c in design.channels if not INSIDE.search(c.name)]
     why = run_rtl(x, pform.build_rtl(name, design, edit), seed, a.stall)
     eng, dw, _ = config(name)
-    bad, count, _ = difference(design, rtl, x, eng.get("mixed", ()), eng.get("channels", 2), "rtl", WHO[a.form], dw if a.form == "orig" else 0)
+    if a.pick:
+        said, why = [[x for x in why if x.startswith("version ") == is_it] for is_it in (True, False)]
+        other, seen = pick.wrong(said, design.versions, pick.copies({v: pform.sources(eng, v) for v in pick.VERSIONS}))
+        why = other + why
+        if not edit:
+            print(f"{name} seed {seed}: the simulator has " + ", ".join(f"channel {k} {v}" for k, v in enumerate(seen)))
+    bad, count, _ = difference(design, rtl, x, eng.get("mixed", ()), eng.get("channels", 2), "rtl", WHO[a.form], dw if a.form == "orig" or "orig" in (design.versions or ()) else 0)
     return why + bad, wrong_in(x, name, "rtl"), count
 
 
 def check_pform(name, a, seed):
     t0 = time.time()
     bad, rtl = rtl_items(name, a, seed, True)
-    diff, wrong, count = in_pform(name, a, seed, a.form, rtl)
+    diff, wrong, count = in_pform(name, a, seed, f"pick-{a.pick}" if a.pick else a.form, rtl)
     return bad + [f"{WHO[a.form]}: {x}" for x in diff + wrong], count, {}, time.time() - t0
 
 
@@ -357,19 +378,32 @@ def plant_pform(m, a):
     return "NOT CAUGHT" + (f" by both: {seen[0]}" if seen else "")
 
 
+def plant_pick(m, a):
+    """A wrong rule in the config: the choice that the simulator reports must be another than the one asked for."""
+    for name in a.configs:
+        _, rtl = rtl_items(name, a, a.seed[0], False)
+        diff, _, _ = in_pform(name, a, a.seed[0], f"pick-{a.pick}-{m}", rtl, ("pick.sv", *pick.WRONG[m]))
+        if not any(x.startswith("channel ") for x in diff):
+            return f"NOT CAUGHT in {name}"
+    return f"caught in {name}: {next(x for x in diff if x.startswith('channel '))[:150]}"
+
+
 def main_pform(a):
     for d in (gruns.OUT, pform.OUT):
         d.mkdir(parents=True, exist_ok=True)
     forms = [(c, form) for c in a.configs for form in ("gform", a.form)]
 
     def build(c, form):
-        pform.build_rtl(c, in_form(c, form))
+        pform.build_rtl(c, in_form(c, form, a.pick))
 
     with ThreadPoolExecutor(a.j) as ex:
         list(ex.map(lambda x: build(*x), forms))
-        failed = report([(f"{c} {WHO[a.form]} seed {s}", ex.submit(check_pform, c, a, s)) for c in a.configs for s in a.seed])
+        failed = report([(f"{c} {a.pick or WHO[a.form]} seed {s}", ex.submit(check_pform, c, a, s)) for c in a.configs for s in a.seed])
         bugs = dict.fromkeys(m for c in a.configs for m in config(c)[0].get(f"{a.form}_mutants", ())) if a.mutants else ()
-        for m, f in [(m, ex.submit(plant_pform, m, a)) for m in bugs]:
+        plants = [(m, ex.submit(plant_pform, m, a)) for m in bugs]
+        if a.pick and a.mutants:
+            plants = [(m, ex.submit(plant_pick, m, a)) for m in pick.WRONG]
+        for m, f in plants:
             print(f"planted {m}: {f.result()}")
             failed |= f.result().startswith("NOT")
     return failed
@@ -385,6 +419,7 @@ def main():
     ap.add_argument("--runs", action="store_true", help="the C that does many clocks in one call")
     ap.add_argument("--pform", action="store_true", help="the P-form RTL against the G-form RTL; with --runs the C of the P-form instead")
     ap.add_argument("--orig", action="store_true", help="the RTL with the original's engines (verilog-axi) against that with ours, copy systems only")
+    ap.add_argument("--pick", metavar="VERSION[,CHANNEL=VERSION ..]", help="the RTL with a version for each channel, chosen by a `config`, against ours")
     ap.add_argument("--room", type=int, nargs="+", default=[0, 64], help="with --runs: items in the channels of the beats; 0: as in the RTL")
     ap.add_argument("-j", type=int, default=2)
     a = ap.parse_args()
@@ -392,10 +427,19 @@ def main():
         ap.error(f"configurations: {' '.join([*ALL, *MANY])}")
     if a.orig and (a.runs or a.pform or set(a.configs) - {*COPY, *MANY}):
         ap.error("--orig: RTL only, for the copy systems, without --runs and --pform")
+    if a.pick:
+        if a.runs or a.pform or a.orig or set(a.configs) - {*COPY, *MANY}:
+            ap.error("--pick: RTL only, for the copy systems, without --runs, --pform and --orig")
+        try:
+            versions = [picked(c, a.pick) for c in a.configs]
+        except ValueError as e:
+            ap.error(f"--pick: {e}")
+        if a.mutants and any(set(v[1:]) != {v[-1]} or v[0] == v[-1] for v in versions):
+            ap.error("--pick with --mutants: channel 0 must have another version than the others, as in pform,0=orig")
     if a.runs:
         return main_runs(a)
-    a.form = "orig" if a.orig else "pform"
-    if a.pform or a.orig:
+    a.form = "orig" if a.orig else "pick" if a.pick else "pform"
+    if a.pform or a.orig or a.pick:
         return main_pform(a)
     gform.OUT.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(a.j) as ex:

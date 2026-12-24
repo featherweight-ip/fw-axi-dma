@@ -24,6 +24,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pick
 import pyslang
 import zuspec.rt.core as rt
 from zuspec.be.sw.proc import PformProgram, ProcError, beat_ports
@@ -272,6 +273,7 @@ def sources(eng, form):
 class Design:
     """An engine of one configuration, read by the front end."""
     form = "pform"
+    versions = None                             # of the channels of a copy system, for `build_rtl`
 
     def __init__(self, name, edit=None, room=0, **more):
         """``edit``: a planted bug; ``room``: how many items the channels of the beats hold at least; ``more``: further defines."""
@@ -435,7 +437,8 @@ DRIVE = """  int in_{v}; bit end_{v}; bit [{w}-1:0] v_{v};
 
 
 def build_rtl(name, design, edit=None):
-    """The simulator with the sources in ``design.form``. ``edit``: a bug planted in one of them."""
+    """The simulator with the sources in ``design.form``, or with ``design.versions`` for the channels of a copy system (`pick.py`).
+    ``edit``: a bug planted in one of the files, or in `pick.sv`."""
     eng, dw, unal = config(name)
     decl, pins, body, finish = [], [], [], []
     for ch in design.channels:
@@ -457,21 +460,29 @@ def build_rtl(name, design, edit=None):
     finish += [f'      $writememh("{m}.rtl", dut.{m});' for m in eng.get("memories", ())]
     tb = TB.format(decl="\n".join(decl), top=eng["top"], pins="".join(pins), body="\n".join(body),
                    any=" || ".join(f"dut.{c.name}.xfer" for c in design.channels), finish="\n".join(finish))
-    files = sources(eng, design.form)
+    files, libs, more = sources(eng, design.form), {}, {}
+    if design.versions:
+        files = [f for f in files if pick.is_shared(f)]
+        libs, more = pick.copies({v: sources(eng, v) for v in pick.VERSIONS}), {"pick.sv": pick.config(design.versions)}
+        if edit:
+            more["pick.sv"], edit = once(edit[1], edit[2], more["pick.sv"], "pick.sv"), None
+        more.update({f"{lib}/{n}": t for lib, texts in libs.items() for n, t in texts.items()})
     text = {f: once(edit[1], edit[2], f.read_text(), f.name) if edit and edit[0] == f.name else f.read_text() for f in files}
     ver = subprocess.run(["verilator", "--version"], capture_output=True, text=True, check=True).stdout
-    key = hashlib.sha256("\0".join([ver, tb, "one driver", *text.values()]).encode()).hexdigest()[:12]
+    key = hashlib.sha256("\0".join([ver, tb, "one driver", *text.values(), *(x for f in more.items() for x in f)]).encode()).hexdigest()[:12]
     d = OUT / f"verilator-{name}-{key}"
     if not (d / "ok").exists():
         d.mkdir(parents=True, exist_ok=True)
         (d / "tb.sv").write_text(tb)
+        for n, t in more.items():
+            (d / n).parent.mkdir(exist_ok=True)
+            (d / n).write_text(t)
         if edit:
             (d / edit[0]).write_text(next(text[f] for f in files if f.name == edit[0]))
             files = [d / f.name if f.name == edit[0] else f for f in files]
         r = subprocess.run(["verilator", "--binary", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style", "-Wwarn-MULTIDRIVEN",
                             "-CFLAGS", "-O1", "-j", "1", "--Mdir", str(d / "obj"), "-o", "simv",
-                            *(f"-D{k}={v}" for k, v in defines(eng, dw, unal).items()), *map(str, files), str(d / "tb.sv"),
-                            "--top-module", "tb"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                            *(f"-D{k}={v}" for k, v in defines(eng, dw, unal).items()), *(pick.arguments(d, files, libs) if libs else [*map(str, files), str(d / "tb.sv"), "--top-module", "tb"])], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         (d / "build.log").write_text(r.stdout)
         if r.returncode:
             raise SystemExit(f"Verilator: {d}/build.log\n" + "\n".join(r.stdout.splitlines()[-8:]))

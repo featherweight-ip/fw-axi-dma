@@ -284,7 +284,7 @@ module copy_channel #(parameter int ID = 0) (input logic clk, input logic rst,
   end
 endmodule
 
-config fast;  design work.copy_system;  default liblist work;  cell copy_channel use accel.copy_channel;  endconfig
+config fast;  design work.copy_system;  cell rv_if use work.rv_if;  cell copy_channel use accel.copy_channel;  endconfig
 ```
 
 **The form is P-form plus a memory port.** The same generator handles it, and only the few `mem` operations are new, in the runtime. It is just as
@@ -307,17 +307,24 @@ statuses at every "done", with its timing error reported. The promise is weaker 
 | `config` rule | slang (our front end's parser) | Verilator 5.055 |
 |---|---|---|
 | `cell m use accel.m` | works | works |
-| `default liblist accel work` | works | works |
+| `default liblist accel work` | works | works, **but it also decides about everything inside a chosen module** (so says the language): leave it out |
 | `cell m liblist accel work` | not tried | works |
 | `instance top.u1 use accel.m` | works | works, **unless the module around the instance is used more than once: then it replaces all of them, without a message** |
 | `instance ... liblist accel work` | works | **ignored without a message** |
 | `cell m use other_name`, no library named | works | **ignored without a message** |
+| a library that does not exist | reported | **ignored without a message** |
 | `instance top.ch[1].u ...` | not in the language | not in the language |
 
 - **Put accelerators in their own library, and select with `use library.module`.** For all channels, use `cell`.
 - **To mix levels by channel,** use `instance`, with the channels as separately named instances directly in the top. A path cannot name one element of a generate
   loop.
-- **Every run prints which modules were chosen,** because a wrong choice is otherwise silent.
+- **Each version is a complete library:** `copy_channel` and everything inside it. Shared parts (`rv_if`, packages, arbiters, memories) are once in `work`. Without
+  `default liblist`, what is inside a chosen module is looked for in its own library first. slang then needs `cell rv_if use work.rv_if`.
+- **Order for Verilator:** packages first, then the libraries, then `work` with the config in it as the last. Otherwise it does not find the config.
+- **Every run prints which modules were chosen, and fails if they are not those asked for,** because a wrong choice is otherwise silent. The simulator reports it
+  itself: `%m %l` in every module of a library.
+- **It works in the real design, in Verilator:** `python checks/csw/system.py copy4m2-32 --pick gform,1=orig,2=pform` gives channel 1 the original's engines, channel 2 the
+  P-form and the others the G-form. Memory and statuses are the same as with our G-form everywhere. With `--mutants` four wrong rules are planted; all are found.
 - Our front end does not take a `config` or libraries yet; it builds from a plain list of files.
 
 ### Replacing the channel itself
