@@ -240,7 +240,7 @@ The gains are those of the P-form. Against the unmodified `verilog-axi` system (
 - **Cycle-exact C** is 3 to 13 times faster than our subsystem with the original engines. Against the unmodified `verilog-axi` system at 8 x 4 it is only 1 to 1.5 times: use it for checking.
 - **One tuning step was taken:** with several memories all inner channels have room for 64 items, not only those of the beats. 4 to 12 % faster at 8 x 4; with one memory no gain, so not done there.
   The extra room hid one planted bug, so the checks also run with less room.
-- **Accelerators in C have no time.** They need 0.03 to 9 ns per beat, about one `memcpy` per job. That is real copying, but no model of how long the DMA takes, so it is not a gain in this table.
+- **Accelerators in C have no time here** ([with one](#accelerators-chosen-with-config) they are slower). They need 0.03 to 9 ns per beat, about one `memcpy` per job. That is real copying, but no model of how long the DMA takes, so it is not a gain in this table.
 - **Accelerators in Verilator are not faster** than the detailed channels: the same time or up to 1.5 times more. The reason was not looked into.
 - **Not measured:** speed with stalls, and of mixes with accelerators.
 
@@ -502,8 +502,26 @@ so many clocks, and when nothing can move any more the program jumps to the next
 
 - **It is too fast, mostly for short jobs:** alone, a job lacks about 4 to 10 clocks, the time inside the engines, which has no place in this model. Nothing was fitted for these channels.
 - **Room in the buffers costs accuracy:** with 64 items instead of the RTL's, which makes fast C fast, the totals are off by -24 to +8 % and short jobs by twice as much or more.
-- **Not covered:** bursts outside the memories take no time, so jobs that fail are left out; two-item buffers; pauses. How much speed this time costs is not measured.
+- **Not covered:** bursts outside the memories take no time, so jobs that fail are left out; two-item buffers; pauses.
 - **Accelerators of 64 bits are too fast,** in Verilator as in C: 40 % in a mix with three detailed channels (`copy4m2-64`). Their numbers were fitted with 32 bits.
+
+**What this time costs in speed,** in ns per beat, long / short jobs, 32 bits, `RV_BUF` 2 (`speed.py copy2m2-32 copy8m4-32 --buf 2 --copies 2 --only rtl-g rtl-a c-g c-gr c-gro c-grt c-a c-at`; the best of 2 copies):
+
+| | 2 x 2 | 8 x 4 |
+|---|---|---|
+| accelerators in C, no time (`c-a`) | 0.05 / 1.2 | 0.3 / 4.3 |
+| **accelerators in C with the time** (`c-at`) | 4.1 / 8.6 | 18 / 40 |
+| accelerators in Verilator (`rtl-a`) | 648 / 673 | 1658 / 1685 |
+| our detailed channels in fast C, no time, own memories (`c-gr`) | 28 / 33 | 46 / 60 |
+| the same on the shared object (`c-gro`) | 40 / 45 | 76 / 90 |
+| **the same with the time** (`c-grt`) | 437 / 634 | 1084 / 1366 |
+| cycle-exact C (`c-g`) | 67 / 132 | 229 / 307 |
+| our source in Verilator (`rtl-g`) | 456 / 534 | 1267 / 1340 |
+
+- **Accelerators keep most of their speed:** with the time they are 40 to 160 times faster than the same accelerators in Verilator, and count the same clocks per beat (within 1 %).
+- **Do not use the time for detailed channels: cycle-exact C is 4 to 7 times faster and its clocks are exact.** With the time, fast C is about as slow as Verilator, 11 to 15 times slower than without it.
+- **The reason is waiting, not the bookkeeping:** a burst that waits for its port is asked again up to 256 times per call (`TURNS` in `checks/csw/gruns.py`). With 16 instead, long jobs take 136 ns (2 x 2) and 395 ns (8 x 4)
+  with the same clocks, still slower than cycle-exact C. Nothing was changed: this was a measurement, not tuning.
 
 In a mix the two kinds share the time of each RAM port: a burst of a detailed RAM waits for the slices of the accelerators that came before it, and they for the
 burst. Without that they did not see each other, and a channel was up to 54 % too fast. Without accelerators the clocks of the detailed memories do not

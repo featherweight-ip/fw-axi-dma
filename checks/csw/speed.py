@@ -29,6 +29,9 @@ The object in Verilator has the bandwidth of our engines with `--buf 1` (`WORD` 
 and written. All jobs are inside the memories; in `long` they have between a half and all of the part of the memory that a channel writes
 (16 KB with two channels), in `short` up to 700 bytes. The statuses and the memories are checked against the jobs.
 
+Only with `--only` (copy systems): `c-gro`, `c-gr` with the memories on the shared object; `c-grt` and `c-at`, that and `c-a` with the time in clocks (`timed` of sim_mem.h).
+Their clocks are those of that time; the difference in ns/beat is what the time costs.
+
 `--pause N` (copy systems): a channel gets its next job N clocks after the `done` of the one before, and its first after N clocks and 7 more for each
 channel before it, much as in `bench/sizing/top.sv`. So one job of a channel is under way at a time. Verilator simulates all clocks of the pause.
 The C in runs has no clocks: when nothing moves any more, its driver goes to the end of the next pause. Its jobs take no time there, so they
@@ -58,6 +61,7 @@ from pform import CONFIGS, DUMP, FILL, ROOT, Design, config, defines, items, sou
 
 OUT = ROOT / "rundir/csw/speed"
 PROGRAMS = ("orig", "rtl-p", "rtl-g", "c-p", "c-g", "c-pr", "c-gr", "c-gpr", "rtl-a", "c-a")   # c-pr, c-gr: c-p and c-g in runs, with room for --room items in the channels of the beats
+OBJECT = {"c-gro": ("gform", 0), "c-grt": ("gform", 1), "c-a": ("accel", 0), "c-at": ("accel", 1)}     # on the shared object: the channels, and if `now` is in clocks
 INPUTS = {"long": {}, "short": dict(n=2000, big=False)}
 NO_ZERO = {"wr": dict(zero=0)}      # the original write engine runs away on a transfer of length 0
 
@@ -341,12 +345,19 @@ static inline __attribute__((always_inline)) long loop(const int LEARN) {{
         moved = 0;
 {pins}
         {tick}more = eng_run(&t);
-{drains}{wake}
+{drains}{wake}{rest}
     }}{passed}
-    return 0; }}
+    return {clocks}; }}
 static void learn(void) {{ loop(1); }}
 static long pass(long total) {{ (void)total; return loop(0); }}
 """
+# As `REST` of gruns.py: the next clock in which something is due, once nothing moved in two calls.
+GR_REST = """
+        static long seen; static int quiet;
+        quiet = moved || pushes != seen ? 0 : quiet + 1; seen = pushes;
+        if (quiet < 2) more = 1;
+        else if (sim_mem_next(&shared)) { more = 1; quiet = 0; }"""
+PUSHES = "static long pushes;\n#define ZSP_ON_PUSH(c, item) (pushes++)\n"
 # `s`: items side by side in the ring
 GR_FEED = """        for (uint32_t s; i_{k} < {n} && (s = {c}_places({x})); ) {{
             uint32_t e = sizeof(({x})->q) / sizeof(T_{k}), w = ({x})->put & (e - 1);
@@ -420,6 +431,7 @@ def c_main(kind, design, pause=0):
     if in_object:
         shared, setup = design.object_setup(look=False)
         shared, fill = "\n" + shared, "\n" + "\n".join(setup) + "\n   " + fill
+    in_clocks = in_object and design.timed
     if kind == "c-g":
         pins = []
         for k, ch, c in ends:
@@ -429,11 +441,12 @@ def c_main(kind, design, pause=0):
                         f"{f}_pop({x}); more = 1; moved++; }}")
         body = G_LOOP.format(fill=fill, first="\n".join(first), pins="\n".join(pins), quiet=40000 + pause,
                              wake="".join("\n" + x for x in [pause_skip(jobs, "n"), *pause_wake(jobs, pause, "n")]) if jobs else "")
-    elif kind in ("c-gr", "c-gpr", "c-a"):
+    elif kind in ("c-gr", "c-gpr", *OBJECT):
         feeds, drains = ([text.format(k=k, c=c.c_name, x=f"&t.c_{c_ident(ch.name)}", n=limit(k, jobs)) for k, ch, c in ends if ch.producer.is_pins == way]
                          for text, way in ((GR_FEED, True), (GR_DRAIN, False)))
-        body = GR_LOOP.format(object=shared, tick="shared.now++; " if in_object else "", fill=fill, first="\n".join(first), pins="\n".join(feeds), drains="\n".join(drains),
-                              clock="\n    long clock = 0;" if jobs else "",
+        body = GR_LOOP.format(object=shared, tick="shared.now++; " if in_object and not in_clocks else "", rest=GR_REST if in_clocks else "",
+                              clocks="(long)(shared.now - begun)" if in_clocks else "0", fill=fill, first="\n".join(first), pins="\n".join(feeds), drains="\n".join(drains),
+                              clock="\n    long clock = 0;" if jobs else "\n    const uint64_t begun = shared.now;" if in_clocks else "",
                               wake="".join("\n" + x for x in [pause_skip(jobs, "clock"), *pause_wake(jobs, pause, "clock", "moved = 1; ")]) if jobs else "",
                               passed="".join(f'\n    if (clock < {pause} * n_{k}) die("a pause was left out");' for k in jobs))
     else:
@@ -450,7 +463,7 @@ def c_main(kind, design, pause=0):
             threads.append(f"    static eng_{inst}_ports_t p_{inst}; " + " ".join(f"p_{inst}.{p} = &ch_{num[n]};" for p, n in ports.items())
                            + f" zsp_timebase_thread_create(&tb, eng_{inst}, 0, &p_{inst});")
         body += P_LOOP.format(threads="\n".join(threads), first="\n".join(first))
-    return design.prog.text() + COMMON + FILL + DUMP + chan + body + C_BENCH.format(bare="\n".join(bare)) + main_text(design, memories)
+    return (PUSHES + design.few_turns(design.prog.text()) if in_clocks else design.prog.text()) + COMMON + FILL + DUMP + chan + body + C_BENCH.format(bare="\n".join(bare)) + main_text(design, memories)
 
 
 def timed(text):
@@ -476,7 +489,7 @@ def build_c(name, kind, design, parts=False, pause=0):
     d.mkdir(parents=True, exist_ok=True)
     text = c_main(kind, design, pause)
     (d / "m.c").write_text(timed(text) if parts else text)
-    run = SHARE if kind in ("c-g", "c-gr", "c-gpr", "c-a") else ["-I", rt.include_dir(), *map(str, rt.source_files())]
+    run = SHARE if kind in ("c-g", "c-gr", "c-gpr", *OBJECT) else ["-I", rt.include_dir(), *map(str, rt.source_files())]
     r = subprocess.run(["gcc", "-O3", "-Wall", "-Wno-unused-function", "m.c", *run, "-o", "m", "-lm"], cwd=d, capture_output=True, text=True)
     (d / "build.log").write_text(r.stderr)
     if r.returncode:
@@ -523,7 +536,7 @@ def measure(name, exe, kind, d, copies, ms):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("configs", nargs="*", default=["rd-32", "rd-64", "wr-32", "wr-64"])
-    ap.add_argument("--only", nargs="+", choices=PROGRAMS, default=PROGRAMS)
+    ap.add_argument("--only", nargs="+", choices=(*PROGRAMS, *(k for k in OBJECT if k not in PROGRAMS)), default=PROGRAMS)
     ap.add_argument("--buf", type=int, default=1, help="items in each buffer (RV_BUF); the G-form needs 2 for a beat in every clock")
     ap.add_argument("--room", type=int, default=64, help="items in the channels of the beats (systems with several memories: in all inner channels), for c-pr, c-gr and c-gpr")
     ap.add_argument("--copies", type=int, default=6)
@@ -538,6 +551,8 @@ def main():
         ap.error(f"configurations: {' '.join(known)}")
     if (a.pause or "blocks" in a.inputs) and {*a.configs} - {*system.COPY, *system.MANY}:
         ap.error("--pause and --inputs blocks need a copy system")
+    if a.pause and {*a.only} & {k for k, (_, timed) in OBJECT.items() if timed}:
+        ap.error("--pause: not for the programs with a time")
     if a.pause < 0:
         ap.error("--pause is a number of clocks")
     designs = {}
@@ -545,8 +560,9 @@ def main():
         if config(c)[0].get("beats"):
             room = {b: a.room for b in system.roomy(c)}
             designs[c] = {"c-g": GDesign(c, RV_BUF=a.buf), "c-gr": RunDesign(c, room=room, RV_BUF=a.buf), "c-gpr": system.PRunDesign(c, room=room, RV_BUF=a.buf)}
-            if c in (*system.COPY, *system.MANY) and "c-a" in a.only:
-                designs[c]["c-a"] = x = RunDesign(c, room=room, versions=system.picked(c, ACCEL), RV_BUF=a.buf)
+            for k in {*a.only} & {*OBJECT} if c in (*system.COPY, *system.MANY) else ():
+                version, in_clocks = OBJECT[k]
+                designs[c][k] = x = type("OnObject", (RunDesign,), {"timed": bool(in_clocks)})(c, room=room, versions=system.picked(c, f"{version},memory=object"), RV_BUF=a.buf)
                 if x.wrong_choice:
                     raise SystemExit(f"{c}: {x.wrong_choice[0]}")
             continue
@@ -555,7 +571,7 @@ def main():
                       **{k: f(c, room={b: a.room for b in p.beats}, RV_BUF=a.buf) for k, f in (("c-gr", RunDesign), ("c-gpr", system.PRunDesign))}}
     with ThreadPoolExecutor(2) as ex:
         copy = {*system.COPY, *system.MANY}
-        only = {c: [k for k in a.only if k in designs[c] or k == "rtl-g" or "c-p" in designs[c] and k[-2:] != "-a" or c in copy and k in ("orig", "rtl-a")] for c in a.configs}
+        only = {c: [k for k in a.only if k in designs[c] or k == "rtl-g" or "c-p" in designs[c] and k != "rtl-a" and k not in OBJECT or c in copy and k in ("orig", "rtl-a")] for c in a.configs}
         jobs = [(c, k) for c in a.configs for k in only[c]]
         exes = dict(zip(jobs, ex.map(lambda j: build((*j, designs[j[0]], a.buf, a.pause)), jobs)))
         timers = {(c, k): build_c(c, k, designs[c][k], True, a.pause) for c in a.configs for k in ("c-gr", "c-gpr") if k in only[c]} if a.parts else {}

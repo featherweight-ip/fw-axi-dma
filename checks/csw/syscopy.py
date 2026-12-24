@@ -81,7 +81,7 @@ def stimulus(channels, mems=1):
         for _ in range(n):
             size, m, k = min(rng.randint(*sizes), part), rng.randrange(mems), rng.randrange(mems)
             src = m * MEM + (not m & 1) * HALF + rng.randint(0, HALF - size)
-            dst = k * MEM + (k & 1) * HALF + ch * part + rng.randint(0, part - size)
+            dst = k * MEM + (HALF + (channels - 1 - ch) * part if k & 1 else ch * part) + rng.randint(0, part - size)      # as in `claims`
             yield pack(*zip((src, dst, size, rng.getrandbits(8)), JOB))
 
     def blocks(rng, n, ch):
