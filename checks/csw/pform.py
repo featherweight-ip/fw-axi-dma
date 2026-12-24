@@ -26,6 +26,7 @@ from pathlib import Path
 
 import pick
 import pyslang
+import zuspec.be.sw
 import zuspec.rt.core as rt
 from zuspec.be.sw.proc import PformProgram, ProcError, beat_ports
 from zuspec.be.sw.proc.types import c_ident
@@ -203,7 +204,7 @@ static void put_hex(FILE *f, u128 v) {{ fprintf(f, "%llx%016llx\\n", (unsigned l
 /* An item is written down when it enters its channel; when it leaves, if it leaves through pins. */
 static void see(const void *c, const void *item, int leaves) {{
     for (int i = 0; i < {count}; i++) if (logs[i].chan == c) {{
-        if (logs[i].leaves == leaves) put_hex(logs[i].f, logs[i].pack(item));
+        if (logs[i].leaves == leaves && logs[i].pack) put_hex(logs[i].f, logs[i].pack(item));
         return; }}
     abort(); }}
 static void on_push(const void *c, const void *item) {{
@@ -356,14 +357,18 @@ class Design:
         """The C that packs or unpacks (``f``) the item ``v`` of a channel."""
         return f(c.item, v) if c.item.struct else v
 
+    def logged(self, ch):
+        """An item of more than 128 bits has no value to write down: those of its channel are not compared."""
+        return self.width(ch) <= 128
+
     def log_setup(self, prefix):
-        return [f'    logs[{i}].chan = &{prefix}{c_ident(c.name)}; logs[{i}].leaves = {int(c.consumer.is_pins)}; logs[{i}].f = file("{c.name}", "c", "w"); logs[{i}].pack = pack_{c_ident(c.name)};'
+        return [f'    logs[{i}].chan = &{prefix}{c_ident(c.name)}; logs[{i}].leaves = {int(c.consumer.is_pins)}; logs[{i}].f = file("{c.name}", "c", "w"); logs[{i}].pack = {f"pack_{c_ident(c.name)}" if self.logged(c) else 0};'
                 for i, c in enumerate(self.channels)]
 
     def packs(self):
         t, ct = self.prog.types, self.ctype
         return "\n".join(f"static u128 pack_{c_ident(c.name)}(const void *p) {{ const {t.store(ct[c.name].item)} *v = p; "
-                         f"return {self.item(t.pack, ct[c.name], '*v')}; }}" for c in self.channels)
+                         f"return {self.item(t.pack, ct[c.name], '*v')}; }}" for c in self.channels if self.logged(c))
 
     def c_text(self):
         t, ct = self.prog.types, self.ctype
@@ -403,7 +408,8 @@ DUMP = """#define DUMP(a, name) do { FILE *f = fopen(name, "w"); if (!f) { perro
     for (size_t i = 0; i < sizeof(a) / sizeof((a)[0]); i++) fprintf(f, "%llx\\n", (unsigned long long)(a)[i]); \\
     fclose(f); } while (0)
 """
-GCC = ["gcc", "-O1", "-Wall", "-g", "-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-I", rt.include_dir()]
+GCC = ["gcc", "-O1", "-Wall", "-g", "-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-I", rt.include_dir(),
+       "-idirafter", str(Path(zuspec.be.sw.__file__).parent / "share/include")]
 
 
 def build_runtime(d):

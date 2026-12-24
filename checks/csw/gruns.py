@@ -19,7 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import gform
-from pform import DUMP, FILL, LOGS, ROOT, Design, arguments, build_rtl, compare, config, items, parse, report, run_c, run_rtl
+from pform import DUMP, FILL, LOGS, ROOT, Design, arguments, build_rtl, compare, config, items, once, parse, report, run_c, run_rtl
 from zuspec.be.sw.proc import GformProgram
 from zuspec.be.sw.proc.types import c_ident
 
@@ -70,7 +70,7 @@ int main(int argc, char **argv) {{
         if (!busy && !moved && !waits) break;
         idle = moved ? 0 : idle + 1;
         if (idle > 100000) {{ puts("the C does not come to rest"); return 1; }}
-        if (busy || moved) busy = eng_run(&t);
+        if (busy || moved) {{ {tick}busy = eng_run(&t); }}
     }}
 {finish}
     return 0; }}
@@ -88,8 +88,30 @@ DRAIN = """        {{ static int left; while ({c}_items(&t.c_{n})) {{
             {c}_popped(&t.c_{n}, 1); moved = 1; }} }}"""
 
 
+# With the shared memory object: its bytes, also as words like the arrays of `ram`, and for each accelerator the sum of the destination at each `done`,
+# as `SEEN` of pform.py has it.
+OBJECT = """static union {{ uint8_t bytes[{size}]; uint{dw}_t w[{mems}][{words}]; }} ram;
+static sim_mem_t shared;
+static struct {{ const void *job, *done; u128 (*pack)(const void *); u128 *jobs; long n_jobs, n_done; FILE *f; }} fast[{channels}];
+static void look(const void *c, const void *item) {{
+    for (int k = 0; k < {channels}; k++) {{
+        if (fast[k].job && fast[k].job == c) {{
+            fast[k].jobs = realloc(fast[k].jobs, (fast[k].n_jobs + 1) * sizeof(u128));
+            fast[k].jobs[fast[k].n_jobs++] = fast[k].pack(item); }}
+        if (fast[k].done && fast[k].done == c) {{
+            if (fast[k].n_done == fast[k].n_jobs) {{ puts("a `done` without a job"); exit(1); }}
+            const u128 j = fast[k].jobs[fast[k].n_done++];
+            const uint32_t at = (uint32_t)(j >> 28) & ~{low}u, len = (uint32_t)(j >> 8) & 0xfffff;
+            uint32_t sum = 0;
+            for (uint32_t i = 0; i < len; i++) sum = sum * 31 + (at + i < sizeof(ram) ? ram.bytes[at + i] : 0);
+            fprintf(fast[k].f, "%x\\n", sum); }} }} }}"""
+METHODS = {"now": "sim_mem_now", "claim": "sim_mem_claim", "release_": "sim_mem_release", "copy": "sim_mem_copy", "read": "sim_mem_read",
+           "write": "sim_mem_write", "turn": "sim_mem_turn", "until_": "sim_mem_until", "move": "sim_mem_move"}
+
+
 class RunDesign(Design):
     form = "gform"
+    has_object = True
 
     def __init__(self, name, *args, **more):
         self.memories = config(name)[0].get("memories", ())     # "<instance>.<array>"
@@ -99,7 +121,28 @@ class RunDesign(Design):
         self.prog = GformProgram(types)
         size = {ch.name: max(ch.capacity, self.room.get(ch.name, 0)) for ch in self.channels}
         self.ctype = {ch.name: self.prog.run_channel(ch.item_type, size[ch.name]) for ch in self.channels}
+        self.in_object = bool(self.versions) and self.versions.memory == "object"
+        if self.in_object:
+            self.prog.objects.bind("mem_if", "sim_mem_t", header=str(ROOT / "checks/csw/sim_mem.h"), functions=METHODS)
         self.prog.cluster_runs("eng", comps, self.channels, size)
+
+    def object_setup(self):
+        """The shared memory object, as `object_text` of pform.py sets it up: (its C, what `main` does first)."""
+        eng, dw, unal = config(self.name)
+        n, mems = len(self.versions), len(self.memories)
+        out = [f"    zsp_mem_init(&shared.m, ram.bytes, sizeof(ram)); shared.word = {dw // 8};"]
+        out += [f"    {p} = &shared;" for p in self.prog.objects.pointers.values()]
+        out += [f'    zsp_mem_set_name(&shared.m, {k}, "channel {k}");' for k in range(n)] + [f'    zsp_mem_set_name(&shared.m, {n}, "the owner of the sources");']
+        for path, member in self.prog.inputs["eng"].items():
+            inst, _, port = path.rpartition(".")
+            if port != "who":
+                raise SystemExit(f"{path}: an input that this bench does not know")
+            out.append(f'    t.{member} = zsp_mem_enter(&shared.m, "tb.dut.{inst.rpartition(".")[0]}");')
+        out += [f"    sim_mem_claim(&shared, {who}, {base}, {size}, {int(mode == 'EXCLUSIVE')});" for who, base, size, mode in eng["claims"]
+                if self.versions[who:who + 1] != ["accel"]]
+        out += [f'    fast[{k}].job = &t.c_job{k}; fast[{k}].done = &t.c_done{k}; fast[{k}].pack = pack_job{k}; fast[{k}].f = file("seen{k}", "c", "w");'
+                for k, v in enumerate(self.versions) if v == "accel"]
+        return OBJECT.format(size=mems << 16, dw=dw, mems=mems, words=(1 << 16) * 8 // dw, channels=n, low=0 if unal else dw // 8 - 1), out
 
     def c_text(self):
         setup, pins, finish, files = self.log_setup("t.c_"), [], [], []
@@ -113,13 +156,20 @@ class RunDesign(Design):
             if ch.consumer.is_pins:
                 pins.append(DRAIN.format(n=n, c=c.c_name))
             finish.append(f'    if ({c.c_name}_items(&t.c_{n})) printf("left {ch.name} %u\\n", {c.c_name}_items(&t.c_{n}));')
-        setup += [f'    FILL(t.m_{m}, "{m}.in");' for m in self.memories]
-        finish += [f'    DUMP(t.m_{m}, "{m}.c");' for m in self.memories]
+        place, logs = (lambda i, m: f"t.m_{m}"), LOGS
+        if self.in_object:
+            place = lambda i, m: f"ram.w[{i}]"
+            text, more = self.object_setup()
+            files.append(text)
+            setup += more
+            logs = "static void look(const void *c, const void *item);\n" + once(r"see\(c, item, 0\); \}\}", "see(c, item, 0); look(c, item); }}", LOGS, "LOGS")
+        setup += [f'    FILL({place(i, m)}, "{m}.in");' for i, m in enumerate(self.memories)]
+        finish += [f'    DUMP({place(i, m)}, "{m}.c");' for i, m in enumerate(self.memories)]
         return ("static void on_push(const void *c, const void *item);\n#define ZSP_ON_PUSH on_push\n"
                 "#include <stdio.h>\n#include <stdlib.h>\n"
                 "#define ZSP_GFORM_CHECK(c, t) do { if (!(c)) { puts(t); exit(1); } } while (0)\n" + self.prog.text()
-                + LOGS.format(channels="", count=len(self.channels), packs=self.packs())
-                + FILL + DUMP + MAIN.format(files="\n".join(files), setup="\n".join(setup), pins="\n".join(pins), finish="\n".join(finish)))
+                + logs.format(channels="", count=len(self.channels), packs=self.packs())
+                + FILL + DUMP + MAIN.format(tick="shared.now++; " if self.in_object else "", files="\n".join(files), setup="\n".join(setup), pins="\n".join(pins), finish="\n".join(finish)))
 
 
 def prepare(name, a, sub):

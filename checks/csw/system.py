@@ -282,6 +282,8 @@ def in_runs(name, a, seed, n, sub, rtl, edit=None):
     if n >= 4:      # otherwise equal results would say nothing about the loops over beats
         why += [f"{x.process} line {x.loc.line}: the loop over beats goes one by one: {x.why}" for x in design.prog.loops
                 if Path(x.loc.file).name in ("rd_data.sv", "wr_eng.sv") and x.why]
+    if a.pick and "accel" in design.versions:       # only the channels that an accelerator has too
+        design = in_form(name, "pick", a.pick)
     bad, count, moved = difference(design, rtl, x, config(name)[0].get("mixed", ()), config(name)[0].get("channels", 2))
     return why + bad, wrong_in(x, name, "c"), count, moved
 
@@ -475,8 +477,6 @@ def main():
             versions = [picked(c, a.pick) for c in a.configs]
         except ValueError as e:
             ap.error(f"--pick: {e}")
-        if a.runs and any(v.memory == "object" for v in versions):
-            ap.error("--runs: the C has no shared memory object yet, so no memory=object")
         if a.mutants and not all(v.planted() for v in versions):
             ap.error("--pick with --mutants: channel 0 must have another version than the others, as in pform,0=orig, or the memories, as in gform,memory=object")
     if a.runs:
