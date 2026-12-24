@@ -263,7 +263,7 @@ DRAIN = """static zsp_frame_t *drain_{n}(zsp_timebase_t *tb, zsp_thread_t *th, i
 def sources(eng, form):
     """The files of an engine in one form. "orig", for the copy systems: the G-form, with the original's engines (verilog-axi) in the place of ours."""
     if form == "accel":
-        return [f for f in sources(eng, "gform") if pick.is_shared(f)] + [pick.ACCEL]
+        return [f for f in sources(eng, "gform") if pick.is_shared(f)] + pick.ACCEL
     if form == "orig":
         ours = ("rd_addr", "rd_cmd_chan", "rd_data", "wr_eng", "wr_sts_chan", "wr_sts", "rd_front")
         files = [f for f in sources(eng, "gform") if f.stem not in ours]

@@ -271,7 +271,7 @@ Verilator bench there: same reports in the same words, same data; 20 planted bug
 
 **Planted conflicts in a whole system are all reported,** with both parties and their bytes: `python checks/csw/conflicts.py --mutants`, two channels on one memory,
 both accelerators or one of them beside a detailed channel. The processor writes a source or touches a destination in use, also those of the next job in line; two channels write the
-same bytes, or one reads what the other writes. Touches after `done`, beside a buffer, or reads of a source are not reported. Four planted bugs in the claims are found.
+same bytes, or one reads what the other writes. Touches after `done`, beside a buffer, or reads of a source are not reported. Five planted bugs in the claims are found.
 
 - **Jobs of one channel** may write the same bytes, or write where an earlier job reads: they are done in order. But a job that reads what the job before it has yet to write is a conflict:
   wait for `done` first. This is no invention of the model: with two copies of 32 bytes, the detailed channel does read the old bytes. With 256 bytes the write happened to be ahead
@@ -321,7 +321,8 @@ config fast;  design work.copy_system;  cell rv_if use work.rv_if;  cell copy_ch
 
 **Built for Verilator:** `model/accel/copy_channel.sv`. It differs from the sketch in three points: it has no memory port, but finds the object by the name
 `shared`, as the memories do; it needs no `ID`, since the object gives it a number (`enter`), and its instance path stands in the messages; and it clears the low
-address bits where the aligned engines do. `python checks/csw/system.py copy4m2-32 --pick accel,memory=object --mutants` compares it with the detailed channels:
+address bits where the aligned engines do. Inside it are three small parts in a row, joined by channels: one takes a job and claims its bytes, one lets the object
+count the time, one copies and says `done`. Each is one process that uses only channels and the object, so that the C generator can take it later. `python checks/csw/system.py copy4m2-32 --pick accel,memory=object --mutants` compares it with the detailed channels:
 every `done`, the bytes at the destination when `done` comes, and the memory at the end are the same, for up to 8 channels and 4 memories. The jobs are random, but
 those with an end outside the memory are left out: there the accelerator stops the run. Five planted bugs and a config without the memory rule are found.
 
@@ -345,7 +346,7 @@ change. `python checks/csw/timing.py copy4m2-32 --pick gform,0=accel`, last `don
 
 | Mix (configuration) | Accelerators | Detailed channels |
 |---|---|---|
-| 1 accelerator, 1 detailed (`copy2-32`) | -12 % | +19 % |
+| 1 accelerator, 1 detailed (`copy2-32`) | -11 % | +20 % |
 | 1 accelerator, 1 detailed (`copy2-32u`) | -11 % | +13 % |
 | 3 accelerators, 1 detailed (`copy4m2-64u`) | -12 to -5 % | +15 % |
 | 1 accelerator, 3 detailed (`copy4m2-32`) | -36 % | +1 to +7 % |

@@ -57,6 +57,7 @@ SCENES = {
     "write into a destination in use": ([ONE], [FAR], job(1, 20, WRITE, 0x200), (holds(cpu(1, 0x200), 0x200, 0x100, "exclusive"),)),
     "read of a destination in use": ([ONE], [FAR], job(1, 20, READ, 0x2fc), (holds(cpu(0, 0x2fc), 0x200, 0x100, "exclusive"),)),
     "read just before the end": ([ONE], [FAR], job(1, 160, READ, 0x200), (holds(cpu(0, 0x200), 0x200, 0x100, "exclusive"),)),
+    "read when only the last writes are missing": ([ONE], [], job(1, 170, READ, 0x200), (holds(cpu(0, 0x200), 0x200, 0x100, "exclusive"),)),   # alone: done after about 190
     "write into the source of the next job": ([ONE, TWO], [FAR], job(2, 20, WRITE, S + 0x400), (holds(cpu(1, S + 0x400), S + 0x400, 0x100, "shared"),)),
     "read of the destination of the next job": ([ONE, TWO], [FAR], job(2, 20, READ, 0x600), (holds(cpu(0, 0x600), 0x600, 0x100, "exclusive"),)),
     "write into the source of two channels": ([ONE], [(ONE[0], *FAR[1:])], job(1, 20, WRITE, S + 0x100), {
@@ -85,14 +86,17 @@ SCENES = {
 }
 SCENES["a channel writes to the part of another"] = ([(S + 0x100, P + 0x100, 0x100)], [], None, {
     "all": (), "mix": (rf"\S*ch0\S* claims {span(P + 0x100, 0x100)} exclusive, but channel 1 holds {span(P, P)} exclusive",)})
-CLAIMS = r"            shared\.claim\(who, e\.dst.*?SHARE\);\n"
-MUTANTS = {     # all in accel/copy_channel.sv
-    "claim-late": (rf"(?s)(        if \(e\.j\.len != 0\) begin [^\n]*\n{CLAIMS}        end\n)(        while \(i - finished >= shared\.ROOM\) @\(posedge clk\);\n)",
+CLAIM = r"            shared\.claim\([^\n]*\n"
+# The destination is not claimed while this line waits.
+RECLAIM = ("            shared.release_(32'(e.who), e.dst, 33'(e.len));\n\\1"
+           "            shared.claim(32'(e.who), e.dst, 33'(e.len), mem_pkg::EXCLUSIVE);\n")
+MUTANTS = {     # all in accel/
+    "claim-late": ("take_job.sv", rf"(        if \(e\.len != 0\) begin [^\n]*\n{CLAIM}{CLAIM}        end\n)(        if \([^\n]*shared\.ROOM\)[^\n]*\n        else [^\n]*\n)",
                    lambda m: m[2].replace("shared.ROOM", "1") + m[1]),
-    "release-early": (r"(?s)(            while \(timed == i\).*?until_[^\n]*\n)", "            shared.release_(who, e.dst, 33'(e.j.len));\n\\1"
-                      "            shared.claim(who, e.dst, 33'(e.j.len), mem_pkg::EXCLUSIVE);\n"),
-    "no-release": (r"            shared\.release_\(who, e\.dst[^\n]*\n", ""),
-    "source-first": (r"(            shared\.claim\(who, e\.dst[^\n]*\n)(            shared\.claim\(who, e\.src[^\n]*\n)", r"\2\1"),
+    "release-early": ("time_job.sv", r"(            shared\.move\([^\n]*\n)", RECLAIM),
+    "release-at-the-end": ("do_job.sv", r"(            shared\.until_\(e\.over\);\n)", RECLAIM),
+    "no-release": ("do_job.sv", r"            shared\.release_\([^\n]*e\.dst[^\n]*\n", ""),
+    "source-first": ("take_job.sv", rf"({CLAIM})({CLAIM})", r"\2\1"),
 }
 
 
@@ -125,7 +129,8 @@ def scene(n, choice, simv, root):
 
 
 def run(choice, mutant=None):
-    edit = ("accel/copy_channel.sv", *MUTANTS[mutant]) if mutant else None
+    file, *text = MUTANTS[mutant] if mutant else (None,)
+    edit = (f"accel/{file}", *text) if mutant else None
     simv = pform.build_rtl(NAME, system.in_form(NAME, "pick", CHOICES[choice]), edit)
     todo = [n for n, (one, two, touch, _) in enumerate(SCENES.values()) if choice != "detailed" or not touch and not two]
     if choice == "detailed":

@@ -44,4 +44,14 @@ package sys_types_pkg;
     bit       none;                 // length 0: the engines have not been asked
   } copy_ent_t;
 
+
+  // Only in the accelerator (model/accel): a job on its way through the parts, with its number in the memory object and the clock in which it is over.
+  typedef struct packed {
+    bit [7:0]  who;
+    bit [31:0] src;
+    bit [31:0] dst;
+    bit [19:0] len;
+    bit [7:0]  tag;
+    bit [63:0] over;
+  } copy_step_t;
 endpackage : sys_types_pkg

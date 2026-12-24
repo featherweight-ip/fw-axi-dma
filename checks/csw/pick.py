@@ -21,7 +21,7 @@ VERSIONS = {"gform": "our engines, G-form", "pform": "our engines, P-form", "ori
 # Not of one channel. A part that is missing here gets into the libraries, and `wrong` reports it: it is outside the channels.
 SHARED = {"rv_if", "ar_arb", "aw_arb", "burst_hold", "r_route", "ram", "rd_split", "wr_split", "copy_sys"}
 OBJECT = Path(__file__).resolve().parents[2] / "model/object/ram.sv"
-ACCEL = Path(__file__).resolve().parents[2] / "model/accel/copy_channel.sv"
+ACCEL = sorted((Path(__file__).resolve().parents[2] / "model/accel").glob("*.sv"))
 # Wrong rules, planted in the config: (pattern, new text). They apply where channel 0 has another version than the others.
 WRONG = {
     "unknown-library": (r"(instance \S+ use )\w+", r"\1nolib"),
@@ -40,11 +40,11 @@ OBJECT_WRONG = {
 # With an accelerator in some channel.
 ACCEL_WRONG = {
     "no-memory-rule": OBJECT_WRONG["no-memory-rule"],
-    "accel-align": ("accel/copy_channel.sv", r"dst = e\.j\.dst & ~LOW", "dst = e.j.dst & ~(LOW >> 1)"),      # shows with an aligned configuration
-    "accel-last-byte": ("accel/copy_channel.sv", r"shared\.copy\(who, e\.dst, e\.src, 33'\(e\.j\.len\)\)", "shared.copy(who, e.dst, e.src, 33'(e.j.len) - 33'(e.j.len[3:0] == 5))"),
-    "accel-tag": ("accel/copy_channel.sv", r"d\.tag   = e\.j\.tag;", "d.tag = e.j.tag & 8'h7f;"),
-    "accel-early": ("accel/copy_channel.sv", r"(copy_done_t d;(?s:.*?)e = ents\[i % MOST\];)(?s:(.*?)(d\.tag   = .*?done\.put\(d\);))", r"\1 \3 \2"),      # the memory at the end is right
-    "accel-source": ("accel/copy_channel.sv", r"(shared\.claim\(who, )e\.src(.*?)SHARE", r"\1e.src\2EXCLUSIVE"),
+    "accel-align": ("accel/take_job.sv", r"j\.dst & ~LOW", "j.dst & ~(LOW >> 1)"),      # shows with an aligned configuration
+    "accel-last-byte": ("accel/do_job.sv", r"(shared\.copy\(.*?)33'\(e\.len\)\)", r"\1 33'(e.len) - 33'(e.len[3:0] == 5))"),
+    "accel-tag": ("accel/do_job.sv", r"d\.tag   = e\.tag;", "d.tag = e.tag & 8'h7f;"),
+    "accel-early": ("accel/do_job.sv", r"(in\.get\(e\);)(?s:(.*?)(d\.tag   = .*?done\.put\(d\);))", r"\1 \3 \2"),      # the memory at the end is right
+    "accel-source": ("accel/take_job.sv", r"(shared\.claim\(.*?)e\.src(.*?)SHARE", r"\1e.src\2EXCLUSIVE"),
 }
 
 
