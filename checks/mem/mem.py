@@ -1,11 +1,12 @@
 """The shared memory object (`model/mem_if.sv`) alone, in Verilator: claims on byte ranges, copies, reads and writes, and the report of a conflict.
 
-    python checks/mem/mem.py [--seed N ..] [--mutants]
+    python checks/mem/mem.py [--seed N ..] [--mutants [claims] [time]]
 
 Random calls of 4 parties on 128 bytes are compared with a model that has a counter for each byte and party (`tb_mem.sv`): what is reported, against
 which parties, at which byte, and all contents. Every kind of report must have come up. Then a scene in time: two copies that share a source,
-with a processor that touches their buffers; the text of the reports must name both parties. Last, a conflict must end a normal run (`STOP` = 1).
-`--mutants` plants 18 bugs in the object; each must be found (under a minute). Output: `rundir/mem/`."""
+with a processor that touches their buffers; the text of the reports must name both parties. Then a conflict must end a normal run (`STOP` = 1).
+Last, the time of copies (`tb_busy.sv`): alone and in competition for a port, against clocks worked out by hand.
+`--mutants` plants bugs in the object; each must be found. `claims` and `time` name the two groups (default: both, 75 s; 45 and 35 s alone). Output: `rundir/mem/`."""
 import argparse
 import re
 import subprocess
@@ -35,6 +36,23 @@ MUTANTS = {
     "outside": ("<= (end_t'(1) << AW)", "<= (end_t'(1) << AW) + 1"),
     "goes-on": ("if (STOP) $fatal", "if (0) $fatal"),
 }
+TIME_MUTANTS = {   # looked for with tb_busy.sv only
+    "no-latency": ("until_ = now + clocks_t'(LATENCY);", "until_ = now;"),
+    "read-port-free": ("rd_at = later(from, rd_free[rd]);", "rd_at = from;"),
+    "write-port-free": ("wr_at = later(rd_at, wr_free[wr]);", "wr_at = rd_at;"),
+    "write-before-read": ("wr_at = later(rd_at, wr_free[wr]);", "wr_at = later(from, wr_free[wr]);"),
+    "ports-together": ("rd_at = later(from, rd_free[rd]);", "rd_at = later(later(from, rd_free[rd]), wr_free[wr]);"),
+    "end-of-write": ("return later(rd_free[rd], wr_free[wr]);", "return wr_free[wr];"),
+    "end-of-read": ("return later(rd_free[rd], wr_free[wr]);", "return rd_free[rd];"),
+    "one-ram": ("return int'(end_t'(addr) >> PORT_AW);", "return 0;"),
+    "no-turns": ("n    = left < end_t'(SLICE) ? left : end_t'(SLICE);", "n    = left;"),
+    "source-crosses": ("(end_t'(src) & ((end_t'(1) << PORT_AW) - 1));", "0;"),
+    "target-crosses": ("(end_t'(dst) & ((end_t'(1) << PORT_AW) - 1));", "0;"),
+    "word-twice": ("(end_t'(base) + done + end_t'(STRB - 1)) / end_t'(STRB);", "(end_t'(base) + done) / end_t'(STRB);"),
+    "first-word": ("if (done == 0) first = end_t'(base) / end_t'(STRB);", ""),
+    "last-word": ("+ done + n - 1) / end_t'(STRB);", "+ done + n) / end_t'(STRB);"),
+    "ports-swapped": ("take(now, port(addr_t'(src + done)), port(addr_t'(dst + done)),", "take(now, port(addr_t'(dst + done)), port(addr_t'(src + done)),"),
+}
 TEXTS = [   # of the scene, in this order
     r"the processor writes 00000118\.\.0000011f, but channel 0 holds 00000100\.\.00000120 shared",
     r"the processor writes 00000118\.\.0000011f, but channel 1 holds 00000110\.\.00000173 shared",
@@ -50,7 +68,7 @@ def build(top, src, out):
     log = out / f"{top}.log"
     with log.open("w") as f:
         rc = subprocess.run(["verilator", "--binary", "--timing", "-Wall", "-Wno-DECLFILENAME", "-Wno-UNUSEDSIGNAL", "-Wno-UNUSEDPARAM", "-Wno-BLKSEQ",
-                             "-CFLAGS", "-O0", "--top", top, "-Mdir", str(out / top), str(src), str(ROOT / "checks/mem/tb_mem.sv")],
+                             "-CFLAGS", "-O0", "--top", top, "-Mdir", str(out / top), str(src), str(ROOT / "checks/mem" / ("tb_busy.sv" if top == "tb_busy" else "tb_mem.sv"))],
                             stdout=f, stderr=subprocess.STDOUT).returncode
     if rc:
         raise SystemExit(f"{top} does not build: {log}")
@@ -81,16 +99,29 @@ def check(src, out, seeds, stop=True):
     return bad, counts
 
 
+def check_time(src, out):
+    r = subprocess.run([str(build("tb_busy", src, out))], capture_output=True, text=True, timeout=60)
+    (out / "busy.txt").write_text(r.stdout + r.stderr)
+    if r.returncode or "\nPASS" not in r.stdout:
+        return [next((x for x in r.stdout.splitlines() if x.startswith("BAD")), "no PASS")]
+    return []
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--seed", type=int, nargs="+", default=[1, 2, 3])
-    ap.add_argument("--mutants", action="store_true")
+    ap.add_argument("--mutants", nargs="*", choices=["claims", "time"])
     a = ap.parse_args()
     src = ROOT / "model/mem_if.sv"
-    bad, counts = check(src, OUT / "same", a.seed)
+    with ThreadPoolExecutor(2) as pool:
+        claims, time = pool.submit(check, src, OUT / "same", a.seed), pool.submit(check_time, src, OUT / "same")
+        (bad, counts), late = claims.result(), time.result()
     print("mem_if:", "; ".join(bad) if bad else f"pass, {len(a.seed)} seeds, {counts}")
-    fail = bool(bad)
-    if a.mutants:
+    print("time of copies:", "; ".join(late) or "pass")
+    fail = bool(bad or late)
+    if a.mutants is not None:
+        groups = a.mutants or ["claims", "time"]
+        todo = (MUTANTS if "claims" in groups else {}) | (TIME_MUTANTS if "time" in groups else {})
         text = src.read_text()
 
         def one(item):
@@ -100,10 +131,12 @@ def main():
             d = OUT / name
             d.mkdir(parents=True, exist_ok=True)
             (d / "mem_if.sv").write_text(text.replace(old, new))
+            if name in TIME_MUTANTS:
+                return name, check_time(d / "mem_if.sv", d)
             return name, check(d / "mem_if.sv", d, a.seed, stop=name == "goes-on")[0]
 
         with ThreadPoolExecutor(2) as pool:
-            for name, found in pool.map(one, MUTANTS.items()):
+            for name, found in pool.map(one, todo.items()):
                 print(f"  {name:22} {'found: ' + found[0][:110] if found else 'NOT FOUND'}")
                 fail |= not found
     sys.exit(fail)

@@ -1,5 +1,5 @@
 // A memory of 2**AW bytes as one object that knows who is using which bytes. Copy channels, accelerators, detailed memories and the
-// software side share it: each names itself with a number `who` (0 .. PARTIES-1). Nothing here takes time.
+// software side share it: each names itself with a number `who` (0 .. PARTIES-1). Only `busy` takes time.
 //
 //   claim(who, base, size, mode)    these bytes are mine until I release them. `mode` is mem_pkg::SHARE: I read them, others may too; or
 //                                   mem_pkg::EXCLUSIVE: nobody else may touch them.
@@ -7,6 +7,7 @@
 //   copy(who, dst, src, size)       moves the bytes at once. `who` must have claimed all of src, and all of dst EXCLUSIVE.
 //   read(who, addr), write(who, addr, data, strb)    one bus word of DW bits at a multiple of its size. No claim is needed, but it must respect
 //                                   those there are: a read hits the EXCLUSIVE claims of others, a write all claims of others and its own SHARE.
+//   busy(who, dst, src, size)       waits as long as such a copy takes; it moves nothing. Call it at a clock edge.
 //   peek(addr), poke(addr, v)       one byte without any check: to load a memory and to look at it
 //
 // The rule is on byte ranges: two buffers may share a page or a bus word. Two claims that overlap are a conflict unless both are SHARE, also those of
@@ -17,6 +18,12 @@
 //
 // Order: all calls act immediately (blocking), so two processes that touch the same bytes in the same clock are in no defined order. Parties that
 // claim first and hand over by a channel ("done") never do that; who reads and writes in one process gets its own order.
+//
+// Time of a copy: LATENCY clocks, then one bus word per clock. Each 2**PORT_AW bytes are one RAM, with a read port and a write port that work at
+// the same time. A port has a clock of its own, "free from": a job that finds it taken comes after. So that a long job does not hold up a
+// short one, a job takes a port for at most SLICE bytes and then asks again: jobs that compete take turns. The write of a slice begins with its
+// read or later, and the slice is over when both are. Two jobs that ask in the same clock are served in no defined order.
+// Only `busy` uses these clocks: `read` and `write` do not take a port's time.
 //
 // The `verilator` comments keep the functions out of line and the loops as loops: otherwise each call becomes thousands of lines of C++.
 `ifndef MEM_IF_SV
@@ -32,9 +39,15 @@ interface mem_if
     parameter int DW      = 32,
     parameter int PARTIES = 16,
     parameter int CLAIMS  = 64,    // that can be held at once, by all parties together
-    parameter bit STOP    = 1'b1
+    parameter bit STOP    = 1'b1,
+    parameter int PORT_AW = 16,    // one RAM is 2**PORT_AW bytes
+    parameter int LATENCY = 16,    // clocks of a copy besides its bus words
+    parameter int SLICE   = 1024   // bytes for which a copy may keep a port
+) (
+    input logic clk                // only for `busy`
 );
-    localparam int STRB = DW / 8;
+    localparam int STRB  = DW / 8;
+    localparam int PORTS = AW > PORT_AW ? 2**(AW - PORT_AW) : 1;
     typedef bit [31:0] addr_t;
     typedef bit [32:0] end_t;      // first address after a range: may be 2**32
     typedef enum bit [2:0] {OK, CLAIM, READ, WRITE, UNCLAIMED, NOT_HELD, OUTSIDE} what_t;
@@ -50,6 +63,13 @@ interface mem_if
     claim_t   held [CLAIMS];
     int       n_held;
     string    names [PARTIES];
+
+    // `now` counts the clock edges. It is assigned nonblocking: at an edge everyone reads the number of that edge.
+    typedef bit [63:0] clocks_t;
+    clocks_t now;
+    clocks_t rd_free [PORTS];      // first clock in which the port has nothing to do yet
+    clocks_t wr_free [PORTS];
+    always_ff @(posedge clk) now <= now + 1;
 
     // what the last call found
     int               n_reports;   // all calls so far
@@ -194,6 +214,64 @@ interface mem_if
         for (int i = 0; i < int'(size); i++) mem[AW'(dst + i)] = mem[AW'(src + i)];
     endfunction
 
+    function automatic int port(input addr_t addr);
+        return int'(end_t'(addr) >> PORT_AW);
+    endfunction
+
+    function automatic clocks_t later(input clocks_t a, input clocks_t b);
+        return a > b ? a : b;
+    endfunction
+
+    // Bus words of the bytes [done, done + n) of a range at `base` that its first `done` bytes have not touched yet.
+    function automatic clocks_t words(input addr_t base, input end_t done, input end_t n);
+        end_t first, last;
+        first = (end_t'(base) + done + end_t'(STRB - 1)) / end_t'(STRB);
+        if (done == 0) first = end_t'(base) / end_t'(STRB);
+        last  = (end_t'(base) + done + n - 1) / end_t'(STRB);
+        return clocks_t'(last + 1 - first);
+    endfunction
+
+    // The size of the next slice: it stays in one RAM on both sides.
+    function automatic end_t slice(input addr_t dst, input addr_t src, input end_t left);
+        end_t n, room;
+        n    = left < end_t'(SLICE) ? left : end_t'(SLICE);
+        room = (end_t'(1) << PORT_AW) - (end_t'(src) & ((end_t'(1) << PORT_AW) - 1));
+        if (room < n) n = room;
+        room = (end_t'(1) << PORT_AW) - (end_t'(dst) & ((end_t'(1) << PORT_AW) - 1));
+        if (room < n) n = room;
+        return n;
+    endfunction
+
+    // Take the two ports for a slice, from the clock `from` on or when they are free; gives the clock in which it is over.
+    function automatic clocks_t take(input clocks_t from, input int rd, input int wr, input clocks_t rd_words, input clocks_t wr_words);
+        clocks_t rd_at, wr_at;
+        rd_at = later(from, rd_free[rd]);
+        wr_at = later(rd_at, wr_free[wr]);
+        rd_free[rd] = rd_at + rd_words;
+        wr_free[wr] = wr_at + wr_words;
+        return later(rd_free[rd], wr_free[wr]);
+    endfunction
+
+    task automatic busy(input int who, input addr_t dst, input addr_t src, input end_t size);
+        clocks_t until_;
+        end_t    done, n;
+        bit      ok_s, ok_d;
+        start();
+        ok_s = inside_mem(who, src, size);
+        ok_d = inside_mem(who, dst, size);
+        if (ok_s && ok_d) begin
+            until_ = now + clocks_t'(LATENCY);
+            while (now < until_) @(posedge clk);
+            done = '0;
+            while (done < size) begin
+                n = slice(addr_t'(dst + done), addr_t'(src + done), size - done);
+                until_ = take(now, port(addr_t'(src + done)), port(addr_t'(dst + done)), words(src, done, n), words(dst, done, n));
+                while (now < until_) @(posedge clk);
+                done = done + n;
+            end
+        end
+    endtask
+
     function automatic bit [DW-1:0] read(input int who, input addr_t addr);
         /*verilator no_inline_task*/
         bit [DW-1:0] v;
@@ -228,6 +306,6 @@ interface mem_if
         mem[AW'(addr)] = v;
     endfunction
 
-    modport user (import claim, import release_, import copy, import read, import write);
+    modport user (import claim, import release_, import copy, import busy, import read, import write);
 endinterface
 `endif

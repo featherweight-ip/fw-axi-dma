@@ -16,8 +16,8 @@ endmodule
 
 module tb_mem;
     localparam int AW = 7, B = 2**AW, P = 4, DW = 32, S = DW / 8;
-    mem_if #(.AW(AW), .DW(DW), .PARTIES(P), .CLAIMS(24), .STOP(1'b0)) m ();
-    mem_if #(.AW(12), .DW(64), .PARTIES(3), .STOP(1'b0)) s ();     // the scene
+    mem_if #(.AW(AW), .DW(DW), .PARTIES(P), .CLAIMS(24), .STOP(1'b0)) m (.clk(1'b0));
+    mem_if #(.AW(12), .DW(64), .PARTIES(3), .STOP(1'b0)) s (.clk(1'b0));     // the scene
 
     int       sh [P][B];     // SHARE claims of a party on a byte
     int       ex [P][B];
@@ -210,7 +210,7 @@ endmodule
 
 // STOP = 1, as in a normal run: a conflict ends the simulation with an error.
 module tb_stop;
-    mem_if #(.AW(8)) m ();
+    mem_if #(.AW(8)) m (.clk(1'b0));
     initial begin
         #5 m.claim(1, 32'h10, 33'd16, mem_pkg::EXCLUSIVE);
         #5 m.write(1, 32'h10, 32'h5, '1);
