@@ -524,15 +524,14 @@ def shared_object(eng, dw):
     return f"mem_if #(.AW({16 + (len(eng['memories']) - 1).bit_length()}), .DW({dw}), .PARTIES(32)) shared (.clk(clk));"
 
 
-def object_text(eng, dw, versions):
+def object_memory(eng, dw, versions, ext="rtl"):
     """In the testbench: the shared memory object, filled and dumped as words like the arrays of `ram`, with the claims of the entry (`claims`).
-    An accelerator claims for each job, so its channel gets none here. `+touch=..`: a processor that touches one word (`conflicts.py`)."""
+    An accelerator claims for each job, so its channel gets none here."""
     mems, words = eng["memories"], (1 << 16) * 8 // dw
     each = lambda what: "\n".join(what.format(m=m, i=i) for i, m in enumerate(mems))
     claims = "\n".join(f"    shared.claim({who}, {base}, {size}, mem_pkg::{mode});" for who, base, size, mode in eng["claims"]
                        if versions[who:who + 1] != ["accel"])
     names = "".join(f'    shared.set_name({k}, "channel {k}");\n' for k in range(len(versions))) + f'    shared.set_name({len(versions)}, "the owner of the sources");\n'
-    counts = "\n".join(f"    n_job[{k}] <= n_job[{k}] + int'(dut.job{k}.xfer); n_done[{k}] <= n_done[{k}] + int'(dut.done{k}.xfer);" for k in range(len(versions)))
     return f"""  {shared_object(eng, dw)}
   bit [{dw - 1}:0] words [{words}];
   initial begin
@@ -546,9 +545,15 @@ def object_text(eng, dw, versions):
     for (int i = 0; i < 65536; i++) words[i / {dw // 8}][i % {dw // 8} * 8 +: 8] = shared.peek((m << 16) + i);
   endfunction
   task dump();
-{each('    load({i}); $writememh("{m}.rtl", words);')}
+{each('    load({i}); $writememh("{m}.EXT", words);').replace("EXT", ext)}
   endtask
-{PROCESSOR.replace("STRB", str(dw // 8)).replace("CHANNELS", str(len(versions))).replace("COUNT", counts)}"""
+"""
+
+
+def object_text(eng, dw, versions):
+    """`object_memory`, and with `+touch=..` a processor that touches one word (`conflicts.py`)."""
+    counts = "\n".join(f"    n_job[{k}] <= n_job[{k}] + int'(dut.job{k}.xfer); n_done[{k}] <= n_done[{k}] + int'(dut.done{k}.xfer);" for k in range(len(versions)))
+    return object_memory(eng, dw, versions) + PROCESSOR.replace("STRB", str(dw // 8)).replace("CHANNELS", str(len(versions))).replace("COUNT", counts)
 
 
 def build_rtl(name, design, edit=None):

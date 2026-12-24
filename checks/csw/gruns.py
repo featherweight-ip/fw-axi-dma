@@ -90,10 +90,11 @@ DRAIN = """        {{ static int left; while ({c}_items(&t.c_{n})) {{
             {c}_popped(&t.c_{n}, 1); moved = 1; }} }}"""
 
 
-# With the shared memory object: its bytes, also as words like the arrays of `ram`, and for each accelerator the sum of the destination at each `done`,
+# With the shared memory object: its bytes, also as words like the arrays of `ram`; and (`LOOK`) for each accelerator the sum of the destination at each `done`,
 # as `SEEN` of pform.py has it.
 OBJECT = """static union {{ uint8_t bytes[{size}]; uint{dw}_t w[{mems}][{words}]; }} ram;
-static sim_mem_t shared;
+static sim_mem_t shared;"""
+LOOK = """
 static struct {{ const void *job, *done; u128 (*pack)(const void *); u128 *jobs; long n_jobs, n_done; FILE *f; }} fast[{channels}];
 static void look(const void *c, const void *item) {{
     for (int k = 0; k < {channels}; k++) {{
@@ -158,8 +159,8 @@ class RunDesign(Design):
         room = re.search(r"parameter int ROOM\s*= (\d+)", pick.MEM_IF.read_text())[1]
         return f"(fast[{k[1]}].n_jobs < {room} ? fast[{k[1]}].n_jobs : {room})"
 
-    def object_setup(self):
-        """The shared memory object, as `object_text` of pform.py sets it up: (its C, what `main` does first)."""
+    def object_setup(self, look=True):
+        """The shared memory object, as `object_text` of pform.py sets it up: (its C, what `main` does first). ``look``: with the sums of `LOOK`."""
         eng, dw, unal = config(self.name)
         n, mems = len(self.versions), len(self.memories)
         out = [f"    zsp_mem_init(&shared.m, ram.bytes, sizeof(ram)); shared.word = {dw // 8};"]
@@ -173,8 +174,8 @@ class RunDesign(Design):
         out += [f"    sim_mem_claim(&shared, {who}, {base}, {size}, {int(mode == 'EXCLUSIVE')});" for who, base, size, mode in eng["claims"]
                 if self.versions[who:who + 1] != ["accel"]]
         out += [f'    fast[{k}].job = &t.c_job{k}; fast[{k}].done = &t.c_done{k}; fast[{k}].pack = pack_job{k}; fast[{k}].f = file("seen{k}", "c", "w");'
-                for k, v in enumerate(self.versions) if v == "accel"]
-        text = OBJECT.format(size=mems << 16, dw=dw, mems=mems, words=(1 << 16) * 8 // dw, channels=n, low=0 if unal else dw // 8 - 1)
+                for k, v in enumerate(self.versions) if v == "accel" and look]
+        text = (OBJECT + LOOK * look).format(size=mems << 16, dw=dw, mems=mems, words=(1 << 16) * 8 // dw, channels=n, low=0 if unal else dw // 8 - 1)
         if self.processor:
             text += "\n" + PROCESSOR.format(taken="\n".join(f"    if (ch == {k}) return fast[{k}].n_jobs - (long){self.ctype[f'job{k}'].c_name}_items(&t.c_job{k});"
                                                            for k, v in enumerate(self.versions) if v == "accel"))
