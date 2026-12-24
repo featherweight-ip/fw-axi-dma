@@ -13,6 +13,7 @@ what may I change, where did it go wrong. It is the vehicle for a demo, and `axi
 | `bench/` | one AXI bench for the original and both forms |
 | `checks/csw/` | the engines as C against their RTL, item by item ([README](checks/csw/README.md)) |
 | `checks/hang/` | the hang check, from source and AXI's rules ([README](checks/hang/README.md)) |
+| `checks/mem/` | the shared memory object with claims on byte ranges (`model/mem_if.sv`) alone: `python checks/mem/mem.py --mutants` |
 | `docs/pilot.md` | what the rewrite pilot showed, and what to do next ([page](docs/pilot.md)) |
 | `rules/` | pilot: rewrites that carry their own proof, and a checker for them ([README](rules/README.md)) |
 

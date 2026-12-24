@@ -261,13 +261,18 @@ finds the common case quickly; only pages with several owners need the exact ran
 **A conflict must never just wait.** The hardware would not wait, so waiting would hide a real bug. The model reports the conflict and names both
 parties. This is useful in itself: it finds software that touches a buffer the DMA still owns, which RTL simulation only shows as wrong data, if at all.
 
+**The memory object exists, in Verilator only so far:** `model/mem_if.sv`, with claims on byte ranges, copies, and reads and writes that respect the claims.
+Not there yet: the bandwidth clock, the detailed RAM blocks on the same object, the page table, and C. A conflict ends the run with a line such as
+`CONFLICT: the processor reads 00000220..00000227, but channel 0 holds 00000203..00000223 exclusive`. A copy also needs its own claims: an accelerator that
+forgets one is reported. `python checks/mem/mem.py --mutants` compares random calls with a model that counts per byte, and finds 18 planted bugs.
+
 ### Accelerators, chosen with `config`
 
 An accelerator is a behavioral module with the same name, parameters and ports as the module it replaces, kept in its own library. A SystemVerilog `config`
 picks it, so the design source does not change:
 
 ```systemverilog
-// library accel: a whole job is one step (sketch: the mem_if calls do not exist yet)
+// library accel: a whole job is one step (sketch: of the mem_if calls, `busy` does not exist yet)
 module copy_channel #(parameter int ID = 0) (input logic clk, input logic rst,
     rv_if.cons job, rv_if.prod done,
     rv_if.prod ar, /* the other AXI channels: unused here */
@@ -275,10 +280,10 @@ module copy_channel #(parameter int ID = 0) (input logic clk, input logic rst,
   always begin
     job_t j;  sts_t s;
     job.get(j);
-    mem.claim(j.src, j.len, SHARE);  mem.claim(j.dst, j.len, EXCLUSIVE);
+    mem.claim(ID, j.src, j.len, SHARE);  mem.claim(ID, j.dst, j.len, EXCLUSIVE);
     mem.busy(j.src, j.dst, j.len);          // waits: delay + bandwidth, shared with other jobs
-    mem.copy(j.dst, j.src, j.len);
-    mem.release(j.src, j.len);  mem.release(j.dst, j.len);
+    mem.copy(ID, j.dst, j.src, j.len);
+    mem.release_(ID, j.src, j.len);  mem.release_(ID, j.dst, j.len);
     s.tag = j.tag;  s.error = 0;
     done.put(s);
   end
